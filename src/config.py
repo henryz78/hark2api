@@ -72,6 +72,8 @@ class Config:
     task_max_records: int = field(default_factory=lambda: int(_env("HARK2API_TASK_MAX_RECORDS", "1000")))
     # Generated media older than this many days is deleted in the background (0 disables).
     media_retention_days: float = field(default_factory=lambda: float(_env("HARK2API_MEDIA_RETENTION_DAYS", "0")))
+    # Largest n accepted by the image endpoints; each image is its own Hark run.
+    max_images_per_request: int = field(default_factory=lambda: max(1, int(_env("HARK2API_MAX_IMAGES_PER_REQUEST", "4"))))
     # Images a chat request may attach (the most recent ones are kept).
     max_input_images: int = field(default_factory=lambda: max(0, int(_env("HARK2API_MAX_INPUT_IMAGES", "4"))))
     # Whether chat image parts may reference http(s) URLs that the server downloads.

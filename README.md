@@ -52,8 +52,8 @@
 | --- | --- | --- |
 | 文本对话 | `/v1/chat/completions` | 支持普通响应、SSE 流式响应和图片输入（识图） |
 | Responses API | `/v1/responses` | 支持文本、图片输入和流式响应 |
-| 文生图 | `/v1/images/generations` | 支持 URL、Base64 和异步任务 |
-| 图片编辑 | `/v1/images/edits` | `multipart/form-data`，每次一张参考图 |
+| 文生图 | `/v1/images/generations` | 支持 URL、Base64、异步任务和 `n` 张并行生成 |
+| 图片编辑 | `/v1/images/edits` | `multipart/form-data`，每次一张参考图，支持 `n` |
 | 异步图片任务 | `/v1/images/tasks` | 支持轮询、持久化和 `Idempotency-Key` |
 | 模型列表 | `/v1/models` | 返回当前可用的 Hark 模型入口 |
 | 媒体访问 | `/v1/media/{filename}` | 为生成结果提供本地访问地址 |
@@ -127,6 +127,7 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 | `HARK2API_QUEUE_TIMEOUT` | `300` | 所有账号都忙时，请求排队等待的最长秒数；超时返回 503 |
 | `HARK2API_QUOTA_COOLDOWN` | `60` | 账号遇到限流或额度不足（HTTP 429/402）后暂停调度的秒数 |
 | `HARK2API_ERROR_COOLDOWN` | `10` | 账号遇到网络错误或上游 5xx 后暂停调度的秒数 |
+| `HARK2API_MAX_IMAGES_PER_REQUEST` | `4` | 图片接口 `n` 的上限 |
 | `HARK2API_MAX_INPUT_IMAGES` | `4` | 一次对话请求最多附带的图片数，超出时保留最新的几张；`0` 表示禁用图片输入 |
 | `HARK2API_REMOTE_IMAGES` | `true` | 是否允许服务端下载消息里的 http(s) 图片链接 |
 | `HARK2API_TASK_RETENTION_DAYS` | `30` | 已结束的任务记录保留天数，`0` 表示不按时间清理 |
@@ -143,6 +144,10 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 - 在消息**发送给 Hark 之前**遇到 Cookie 失效、限流、额度不足、网络错误或上游 5xx，会自动换下一个账号重试。消息一旦发出就不再重试，避免重复生成、重复扣额度。
 - 轮询生成结果时遇到偶发的网络错误或 5xx 会继续轮询，连续失败 5 次才放弃。
 - `/admin/accounts` 返回每个账号的 `active_requests`（进行中请求数）和 `available_at`（冷却或额度恢复时间）；`/admin/status` 的 `accounts` 里有 `busy`、`active_requests`、`waiting`。
+
+## 一次生成多张
+
+图片接口的 `n` 大于 1 时，每张图都是一次独立的 Hark 生成，经账号池并行执行：账号够多就同时生成，不够就排队。部分失败时返回成功的那些；异步任务会显示“已生成 2/3”这样的真实进度，部分失败时阶段为“部分完成”，并在 `partial_error` 里给出原因。每张图都会消耗一次额度。
 
 ## 图片输入（识图）
 

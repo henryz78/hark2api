@@ -10,6 +10,7 @@ import queue
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -22,7 +23,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from config import CFG, PROJECT_DIR
 from services.account_pool import HarkAccountPool
-from services.hark import HarkAuthError, HarkBusyError, HarkError, HarkGenerationError, HarkNetworkError
+from services.hark import HarkAuthError, HarkBusyError, HarkError, HarkGenerationError, HarkNetworkError, HarkResult
 from services.input_images import InputImage, InputImageError, load_image
 from storage.media import cleanup_media, media_files, start_media_janitor
 from storage.task_store import TaskStore
@@ -167,7 +168,7 @@ class ResponsesRequest(BaseModel):
 class ImageRequest(BaseModel):
     prompt: str = Field(min_length=1)
     model: str = "hark-image"
-    n: int = Field(default=1, ge=1, le=1)
+    n: int = Field(default=1, ge=1, le=10)
     response_format: str = "url"
     timeout: int | None = Field(default=None, ge=1, le=900)
     async_: bool = False
@@ -383,13 +384,63 @@ def _image_data(images: list[dict[str, Any]], prompt: str, response_format: str,
     return data
 
 
-def _image_response(result, prompt: str, response_format: str, request: Request) -> dict[str, Any]:
-    return {"created": int(time.time()), "data": _image_data(result.attachments, prompt, response_format, request)}
+def _check_n(n: int) -> None:
+    if not 1 <= n <= CFG.max_images_per_request:
+        raise HTTPException(422, f"n must be between 1 and {CFG.max_images_per_request}")
 
 
-def _task_result_images(result) -> list[dict[str, Any]]:
+def run_images(
+    n: int,
+    prompt: str,
+    timeout: int | None,
+    input_attachment: InputImage | None = None,
+    on_status=None,
+    on_done=None,
+) -> tuple[list[HarkResult], list[Exception]]:
+    """Run ``n`` independent Hark generations, in parallel when n > 1.
+
+    Each run takes its own slot in the account pool, so with several idle
+    accounts the images are generated at the same time. Returns the
+    successful results and the errors; raises the first error if none worked.
+    """
+    def one() -> HarkResult:
+        result = client.run(
+            prompt,
+            timeout=timeout,
+            on_status=on_status,
+            require_attachment=True,
+            input_attachment=input_attachment,
+        )
+        if on_done:
+            on_done(result)
+        return result
+
+    if n == 1:
+        return [one()], []
+    results: list[HarkResult] = []
+    errors: list[Exception] = []
+    with ThreadPoolExecutor(max_workers=n, thread_name_prefix="hark-image") as executor:
+        for future in [executor.submit(one) for _ in range(n)]:
+            try:
+                results.append(future.result())
+            except Exception as exc:  # collected; raised below only if every run failed
+                errors.append(exc)
+    if not results:
+        raise errors[0]
+    return results, errors
+
+
+def _attachments(results: list[HarkResult]) -> list[dict[str, Any]]:
+    return [attachment for result in results for attachment in result.attachments]
+
+
+def _image_response(results: list[HarkResult], prompt: str, response_format: str, request: Request) -> dict[str, Any]:
+    return {"created": int(time.time()), "data": _image_data(_attachments(results), prompt, response_format, request)}
+
+
+def _task_result_images(results: list[HarkResult]) -> list[dict[str, Any]]:
     images = []
-    for attachment in result.attachments:
+    for attachment in _attachments(results):
         if not str(attachment.get("mediaType", "")).startswith("image/"):
             continue
         filename = Path(str(attachment.get("filename") or "")).name
@@ -403,13 +454,17 @@ def _task_result_images(result) -> list[dict[str, Any]]:
     return images
 
 
+def _refresh_usage_for(results: list[HarkResult], task_id: str | None = None) -> None:
+    seen: set[str] = set()
+    for result in results:
+        if result.account_id and result.account_id not in seen:
+            _schedule_usage_refresh(result, task_id if not seen else None)
+            seen.add(result.account_id)
+
+
 def _task_response(task: dict[str, Any], request: Request) -> dict[str, Any]:
     result = task.get("result") or {}
-    output = {
-        key: value
-        for key, value in task.items()
-        if key not in {"request_hash", "idempotency_key_hash", "account_id"}
-    }
+    output = _public_task(task)
     if task.get("status") == "completed":
         output["data"] = _image_data(
             result.get("images") or [],
@@ -426,7 +481,9 @@ def _queue_image(
     response_format: str,
     idempotency_key: str | None = None,
     input_attachment: tuple[str, str, bytes] | None = None,
+    n: int = 1,
 ):
+    _check_n(n)
     if response_format not in {"url", "b64_json"}:
         raise HTTPException(422, "response_format must be url or b64_json")
     if idempotency_key and len(idempotency_key) > 256:
@@ -444,6 +501,7 @@ def _queue_image(
         "prompt": prompt,
         "response_format": response_format,
         "input": input_meta,
+        **({"n": n} if n != 1 else {}),
     }, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
     # Look-up, queue check and creation happen under the store lock, so two
@@ -468,6 +526,7 @@ def _queue_image(
             response_format=response_format,
             request_hash=request_hash,
             idempotency_key_hash=key_hash,
+            n=n,
         )
     task_id = task["id"]
 
@@ -481,23 +540,36 @@ def _queue_image(
             phase="等待 Hark 响应",
         )
 
+        done = 0
+        done_lock = threading.Lock()
+
         def on_status(stage: str):
-            tasks.update(
-                task_id,
-                phase=_task_phase(stage),
-                progress=None,
-                progress_known=False,
-            )
+            if n == 1:
+                tasks.update(task_id, phase=_task_phase(stage), progress=None, progress_known=False)
+            elif done == 0:
+                tasks.update(task_id, phase=f"{_task_phase(stage)}（0/{n}）")
+
+        def on_done(_result):
+            nonlocal done
+            if n == 1:
+                return
+            with done_lock:
+                done += 1
+                tasks.update(
+                    task_id,
+                    phase=f"已生成 {done}/{n}",
+                    progress=round(done * 100 / n),
+                    progress_known=True,
+                )
 
         try:
-            result = client.run(
-                prompt,
-                timeout=timeout,
-                on_status=on_status,
-                require_attachment=True,
+            results, errors = run_images(
+                n, prompt, timeout,
                 input_attachment=input_attachment,
+                on_status=on_status,
+                on_done=on_done,
             )
-            images = _task_result_images(result)
+            images = _task_result_images(results)
             if not images:
                 raise HarkGenerationError("Hark did not return an image")
             tasks.update(
@@ -505,13 +577,14 @@ def _queue_image(
                 status="completed",
                 progress=100,
                 progress_known=True,
-                phase="已完成",
+                phase="已完成" if not errors else f"部分完成（{len(results)}/{n}）",
                 elapsed=round(time.time() - started, 1),
                 result={"images": images},
-                account_id=result.account_id,
+                account_id=results[0].account_id,
+                partial_error=str(errors[0]) if errors else None,
                 usage_status="idle",
             )
-            _schedule_usage_refresh(result, task_id)
+            _refresh_usage_for(results, task_id)
         except Exception as exc:
             tasks.update(
                 task_id,
@@ -774,11 +847,12 @@ def responses(req: ResponsesRequest, request: Request, _=Depends(auth)):
 def image_generations(req: ImageRequest, request: Request, _=Depends(auth)):
     if req.response_format not in {"url", "b64_json"}:
         raise HTTPException(422, "response_format must be url or b64_json")
+    _check_n(req.n)
     if req.async_:
-        return _queue_image(req.prompt, req.timeout, req.response_format)
-    result = client.run(req.prompt, timeout=req.timeout, require_attachment=True)
-    _schedule_usage_refresh(result)
-    return _image_response(result, req.prompt, req.response_format, request)
+        return _queue_image(req.prompt, req.timeout, req.response_format, n=req.n)
+    results, _errors = run_images(req.n, req.prompt, req.timeout)
+    _refresh_usage_for(results)
+    return _image_response(results, req.prompt, req.response_format, request)
 
 
 @app.post("/v1/images/tasks")
@@ -787,7 +861,7 @@ def create_image_task(
     idempotency_key: str | None = Header(default=None),
     _=Depends(auth),
 ):
-    return _queue_image(req.prompt, req.timeout, req.response_format, idempotency_key)
+    return _queue_image(req.prompt, req.timeout, req.response_format, idempotency_key, n=req.n)
 
 
 @app.get("/v1/images/tasks/{task_id}")
@@ -818,8 +892,7 @@ def image_edits(
         raise HTTPException(422, "prompt must not be empty")
     if response_format not in {"url", "b64_json"}:
         raise HTTPException(422, "response_format must be url or b64_json")
-    if n != 1:
-        raise HTTPException(422, "Hark supports one edited image per request")
+    _check_n(n)
     if timeout is not None and not 1 <= timeout <= 900:
         raise HTTPException(422, "timeout must be between 1 and 900 seconds")
     if mask is not None:
@@ -842,16 +915,12 @@ def image_edits(
             response_format,
             idempotency_key,
             input_attachment=(filename, media_type, content),
+            n=n,
         )
 
-    result = client.run(
-        prompt,
-        timeout=timeout,
-        require_attachment=True,
-        input_attachment=(filename, media_type, content),
-    )
-    _schedule_usage_refresh(result)
-    return _image_response(result, prompt, response_format, request)
+    results, _errors = run_images(n, prompt, timeout, input_attachment=(filename, media_type, content))
+    _refresh_usage_for(results)
+    return _image_response(results, prompt, response_format, request)
 
 
 @app.get("/v1/media/{name}")

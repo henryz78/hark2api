@@ -259,3 +259,96 @@ def test_streaming_chat_passes_images(api, monkeypatch):
     ]}) as response:
         response.read()
     assert len(seen["input_attachments"]) == 1
+
+
+def fake_image_runs(monkeypatch, fail_on=(), delay=0.0):
+    """Each call returns a distinct image; calls listed in fail_on raise."""
+    import threading
+    from services.hark import HarkGenerationError
+    lock = threading.Lock()
+    calls = []
+
+    def run(prompt, timeout=None, on_status=None, input_attachment=None, **kwargs):
+        with lock:
+            index = len(calls)
+            calls.append(input_attachment)
+        time.sleep(delay)
+        if index in fail_on:
+            raise HarkGenerationError(f"run {index} failed")
+        name = f"multi-{index}.png"
+        path = Path(appmod.CFG.media_dir) / name
+        path.write_bytes(PNG)
+        return HarkResult("conv", "msg", "", [{"filename": name, "path": str(path), "mediaType": "image/png"}],
+                          account_id=f"acc_{index}")
+
+    monkeypatch.setattr(appmod.client, "run", run)
+    return calls
+
+
+def test_generations_n_runs_in_parallel(api, monkeypatch):
+    calls = fake_image_runs(monkeypatch, delay=0.3)
+    started = time.monotonic()
+    body = api.post("/v1/images/generations", json={"prompt": "cats", "n": 3}).json()
+    assert len(calls) == 3
+    assert sorted(item["url"].rsplit("/", 1)[1] for item in body["data"]) == ["multi-0.png", "multi-1.png", "multi-2.png"]
+    assert time.monotonic() - started < 0.8
+
+
+def test_generations_n_returns_partial_results(api, monkeypatch):
+    fake_image_runs(monkeypatch, fail_on={1})
+    body = api.post("/v1/images/generations", json={"prompt": "cats", "n": 3}).json()
+    assert len(body["data"]) == 2
+
+
+def test_generations_n_all_failed(api, monkeypatch):
+    fake_image_runs(monkeypatch, fail_on={0, 1})
+    response = api.post("/v1/images/generations", json={"prompt": "cats", "n": 2})
+    assert response.status_code == 502
+    assert "failed" in response.json()["error"]["message"]
+
+
+def test_generations_n_limit(api, monkeypatch):
+    monkeypatch.setattr(appmod.CFG, "max_images_per_request", 2)
+    fake_image_runs(monkeypatch)
+    response = api.post("/v1/images/generations", json={"prompt": "cats", "n": 3})
+    assert response.status_code == 422
+    assert "between 1 and 2" in response.json()["error"]["message"]
+
+
+def _wait_task(api, task_id):
+    for _ in range(200):
+        task = api.get(f"/v1/images/tasks/{task_id}").json()
+        if task["status"] in {"completed", "failed"}:
+            return task
+        time.sleep(0.02)
+    raise AssertionError("task did not finish")
+
+
+def test_async_task_with_n_and_partial_failure(api, monkeypatch):
+    fake_image_runs(monkeypatch, fail_on={0})
+    task_id = api.post("/v1/images/tasks", json={"prompt": "dogs", "n": 3}).json()["task_id"]
+    task = _wait_task(api, task_id)
+    assert task["status"] == "completed"
+    assert task["n"] == 3
+    assert len(task["data"]) == 2
+    assert task["phase"] == "部分完成（2/3）"
+    assert "run 0 failed" in task["partial_error"]
+
+
+def test_idempotency_distinguishes_n(api, monkeypatch):
+    fake_image_runs(monkeypatch)
+    headers = {"Idempotency-Key": "n-key"}
+    api.post("/v1/images/tasks", json={"prompt": "owl"}, headers=headers)
+    clash = api.post("/v1/images/tasks", json={"prompt": "owl", "n": 2}, headers=headers)
+    assert clash.status_code == 409
+
+
+def test_edits_with_n_reuse_the_reference(api, monkeypatch):
+    calls = fake_image_runs(monkeypatch)
+    body = api.post(
+        "/v1/images/edits",
+        data={"prompt": "make it blue", "n": "2"},
+        files={"image": ("ref.png", PNG, "image/png")},
+    ).json()
+    assert len(body["data"]) == 2
+    assert calls == [("ref.png", "image/png", PNG)] * 2
