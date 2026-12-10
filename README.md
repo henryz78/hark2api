@@ -174,10 +174,22 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 
 ```bash
 pip install -r requirements-dev.txt
+python -m pyflakes src tests
 python -m pytest
 ```
 
-测试会用假的 Hark 客户端替换上游，不需要真实账号，也不会访问网络。
+测试会用假的 Hark 客户端替换上游，不需要真实账号，也不会访问网络。GitHub Actions 会在 Python 3.10 / 3.12 / 3.13 上跑同样的检查。
+
+代码结构：
+
+| 位置 | 内容 |
+| --- | --- |
+| `src/api/app.py` | 创建应用：中间件、错误处理、注册路由、后台清理 |
+| `src/api/deps.py` | 账号池、任务存储、鉴权等共享对象 |
+| `src/api/prompts.py` | 把对话消息拼成 Hark 提示词并收集输入图片 |
+| `src/api/routes/` | `chat`（文本）、`images`（图片与任务）、`admin`（控制台接口）、`pages`（页面与健康检查） |
+| `src/services/` | Hark 客户端、账号池调度、输入图片下载 |
+| `src/storage/` | 任务记录与媒体文件 |
 
 ## 社区交流
 

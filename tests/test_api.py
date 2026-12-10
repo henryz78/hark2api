@@ -9,13 +9,18 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api import app as appmod
+from api import prompts
+from api.routes import admin as admin_routes
+from api.routes import images as image_routes
+from config import CFG
 from services.hark import HarkBusyError, HarkResult
 
 
 @pytest.fixture
 def api(monkeypatch):
-    monkeypatch.setattr(appmod.CFG, "api_key", "")
-    monkeypatch.setattr(appmod, "_schedule_usage_refresh", lambda *a, **k: None)
+    monkeypatch.setattr(CFG, "api_key", "")
+    for module in (image_routes, admin_routes):
+        monkeypatch.setattr(module, "schedule_usage_refresh", lambda *a, **k: None)
     return TestClient(appmod.app)
 
 
@@ -41,7 +46,7 @@ def test_models(api):
 
 
 def test_api_key_required_when_configured(api, monkeypatch):
-    monkeypatch.setattr(appmod.CFG, "api_key", "secret")
+    monkeypatch.setattr(CFG, "api_key", "secret")
     assert api.get("/v1/models").status_code == 401
     assert api.get("/v1/models", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert api.get("/v1/models", headers={"Authorization": "Bearer secret"}).status_code == 200
@@ -94,7 +99,7 @@ def test_validation_error_is_openai_shaped(api):
 
 def _image_attachment():
     name = "test-image.png"
-    path = Path(appmod.CFG.media_dir) / name
+    path = Path(CFG.media_dir) / name
     path.write_bytes(b"\x89PNG fake")
     return [{"filename": name, "path": str(path), "mediaType": "image/png", "size": path.stat().st_size}]
 
@@ -139,7 +144,7 @@ def test_media_rejects_path_traversal(api):
 
 
 def test_malformed_bearer_header_is_401(api, monkeypatch):
-    monkeypatch.setattr(appmod.CFG, "api_key", "secret")
+    monkeypatch.setattr(CFG, "api_key", "secret")
     assert api.get("/v1/models", headers={"Authorization": "Bearer "}).status_code == 401
 
 
@@ -197,12 +202,12 @@ def test_chat_with_image(api, monkeypatch):
 def test_chat_image_only_gets_default_prompt(api, monkeypatch):
     seen = fake_run(monkeypatch)
     api.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": [image_part()]}]})
-    assert seen["prompt"] == appmod.IMAGE_ONLY_PROMPT
+    assert seen["prompt"] == prompts.IMAGE_ONLY_PROMPT
     assert len(seen["input_attachments"]) == 1
 
 
 def test_chat_keeps_most_recent_images(api, monkeypatch):
-    monkeypatch.setattr(appmod.CFG, "max_input_images", 2)
+    monkeypatch.setattr(CFG, "max_input_images", 2)
     seen = fake_run(monkeypatch)
     api.post("/v1/chat/completions", json={"messages": [
         {"role": "user", "content": [{"type": "text", "text": "first"}, image_part()]},
@@ -235,7 +240,7 @@ def test_chat_bad_image_is_rejected_before_upstream(api, monkeypatch):
 
 
 def test_chat_image_input_can_be_disabled(api, monkeypatch):
-    monkeypatch.setattr(appmod.CFG, "max_input_images", 0)
+    monkeypatch.setattr(CFG, "max_input_images", 0)
     fake_run(monkeypatch)
     response = api.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": [image_part()]}]})
     assert response.status_code == 422
@@ -276,7 +281,7 @@ def fake_image_runs(monkeypatch, fail_on=(), delay=0.0):
         if index in fail_on:
             raise HarkGenerationError(f"run {index} failed")
         name = f"multi-{index}.png"
-        path = Path(appmod.CFG.media_dir) / name
+        path = Path(CFG.media_dir) / name
         path.write_bytes(PNG)
         return HarkResult("conv", "msg", "", [{"filename": name, "path": str(path), "mediaType": "image/png"}],
                           account_id=f"acc_{index}")
@@ -308,7 +313,7 @@ def test_generations_n_all_failed(api, monkeypatch):
 
 
 def test_generations_n_limit(api, monkeypatch):
-    monkeypatch.setattr(appmod.CFG, "max_images_per_request", 2)
+    monkeypatch.setattr(CFG, "max_images_per_request", 2)
     fake_image_runs(monkeypatch)
     response = api.post("/v1/images/generations", json={"prompt": "cats", "n": 3})
     assert response.status_code == 422

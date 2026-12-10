@@ -5,6 +5,9 @@ from api.app import app
 from config import CFG
 
 
+__all__ = ["app"]
+
+
 if __name__ == "__main__":
     import uvicorn
 
