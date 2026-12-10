@@ -202,6 +202,7 @@ def admin_status(_=Depends(admin_auth)):
         "api_key_enabled": bool(CFG.api_key),
         "admin_key_enabled": bool(admin_keys()),
         "admin_key_separate": bool(CFG.admin_key),
+        "limits": {"max_images_per_request": CFG.max_images_per_request},
         "accounts": client.stats(),
         "media": {"count": len(media), "bytes": sum(path.stat().st_size for path in media)},
     }

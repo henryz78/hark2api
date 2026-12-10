@@ -17,4 +17,6 @@ RUN mkdir -p /app/data/media
 
 VOLUME ["/app/data"]
 EXPOSE 18611
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18611/healthz', timeout=4)"]
 CMD ["python", "-m", "uvicorn", "main:app", "--app-dir", "/app/src", "--host", "0.0.0.0", "--port", "18611"]

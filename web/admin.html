@@ -2806,6 +2806,13 @@
       .community-control { grid-template-columns: 1fr; align-items: start; }
       .community-control img { width: 150px; height: 150px; }
     }
+    .count-picker { display: inline-flex; align-items: center; gap: 4px; }
+    .count-picker select { min-height: 34px; border: 1px solid transparent; border-radius: 999px; padding: 5px 8px; color: var(--muted); background: transparent; font: inherit; font-size: 12px; font-weight: 750; cursor: pointer; }
+    .count-picker select:hover, .count-picker select:focus { border-color: rgba(255, 255, 255, .76); color: var(--ink-strong); background: rgba(255, 255, 255, .58); outline: none; }
+    .result-grid { display: grid; flex: 1; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-height: 0; margin: 20px 0 14px; }
+    .result-grid .result-image { margin: 0; }
+    .result-grid .result-image img { max-height: 260px; }
+    .result-note { color: var(--warn); }
   </style>
 </head>
 <body>
@@ -2943,6 +2950,7 @@
               <div class="prompt-tools">
                 <button id="chooseReference" class="tool-button" type="button"><span aria-hidden="true">＋</span>添加参考图</button>
                 <button id="extractStyle" class="tool-button" type="button" disabled><span aria-hidden="true">✦</span>提取风格</button>
+                <label class="count-picker" title="每张图单独生成，各消耗一次额度"><select id="imageCount" aria-label="生成数量"><option value="1">1 张</option></select></label>
               </div>
               <button class="button primary" type="submit">生成</button>
             </div>
@@ -3141,6 +3149,7 @@
       setText('#cookieState', data.cookie_configured ? '已配置' : '未配置');
       setText('#keyState', data.admin_key_separate ? 'API 与管理 Key 分开' : (data.api_key_enabled ? '已启用' : '未启用'));
       setText('#mediaState', `${media.count || 0} 个文件，${formatBytes(media.bytes)}`);
+      renderImageCountOptions(data.limits?.max_images_per_request);
       setText('#metricAccounts', accounts.total || 0);
       const activity = [`${accounts.enabled || 0} 个启用`];
       if (accounts.busy) activity.push(`${accounts.busy} 个处理中`);
@@ -3150,6 +3159,15 @@
       setText('#metricHealthyMeta', `${accounts.error || 0} 个需检查`);
       setText('#metricMedia', media.count || 0);
       setText('#metricMediaMeta', formatBytes(media.bytes));
+    }
+
+    function renderImageCountOptions(max) {
+      const select = $('#imageCount');
+      const limit = Math.max(1, Math.min(10, Number(max) || 1));
+      if (!select || select.options.length === limit) return;
+      const current = Math.min(Number(select.value) || 1, limit);
+      select.innerHTML = Array.from({ length: limit }, (_, index) => `<option value="${index + 1}">${index + 1} 张</option>`).join('');
+      select.value = String(current);
     }
 
     function renderRecentTasks() {
@@ -3282,7 +3300,7 @@
           '<td>' + statusBadge(task.status) + '</td>' +
           '<td><span class="primary-cell">' + escapeHtml(task.prompt || '') + '</span><span class="sub-cell">' + escapeHtml(phase) + '</span></td>' +
           '<td class="num">' + (task.elapsed == null ? '--' : task.elapsed + 's') + '</td>' +
-          '<td>' + (task.error ? '<span class="sub-cell" title="' + escapeHtml(task.error) + '">' + escapeHtml(task.error).slice(0, 80) + '</span>' : '<span class="sub-cell">--</span>') + '</td>' +
+          '<td>' + ((task.error || task.partial_error) ? '<span class="sub-cell" title="' + escapeHtml(task.error || task.partial_error) + '">' + (task.error ? '' : '部分失败：') + escapeHtml(task.error || task.partial_error).slice(0, 80) + '</span>' : '<span class="sub-cell">--</span>') + '</td>' +
           '<td>' + (['completed', 'failed'].includes(task.status) ? '<button class="button danger small" data-task-action="delete" data-id="' + escapeHtml(task.id) + '">删除</button>' : '<span class="sub-cell">运行中</span>') + '</td>' +
         '</tr>';
       }).join('');
@@ -3592,13 +3610,17 @@
         result.innerHTML = '<span class="badge bad">失败</span><p class="result-copy">' + escapeHtml(task.error || '任务失败') + '</p>';
         return;
       }
-      const item = (task.data || [])[0];
-      if (!item || !item.url) {
+      const items = (task.data || []).filter((item) => item && item.url);
+      if (!items.length) {
         actions.hidden = true;
         result.textContent = '任务完成，但没有返回图片。';
         return;
       }
-      result.innerHTML = '<div class="result-image"><img src="' + escapeHtml(item.url) + '" alt="生成结果"></div><p class="result-copy"><a href="' + escapeHtml(item.url) + '" target="_blank" rel="noreferrer">打开原图</a></p>';
+      const figure = (item, index) => '<a class="result-image" href="' + escapeHtml(item.url) + '" target="_blank" rel="noreferrer" title="打开原图"><img src="' + escapeHtml(item.url) + '" alt="生成结果 ' + (index + 1) + '"></a>';
+      const note = task.partial_error ? '<p class="result-copy result-note">部分图片生成失败：' + escapeHtml(task.partial_error) + '</p>' : '';
+      result.innerHTML = items.length === 1
+        ? '<div class="result-image"><img src="' + escapeHtml(items[0].url) + '" alt="生成结果"></div>' + note + '<p class="result-copy"><a href="' + escapeHtml(items[0].url) + '" target="_blank" rel="noreferrer">打开原图</a></p>'
+        : '<div class="result-grid">' + items.map(figure).join('') + '</div>' + note + '<p class="result-copy">点击图片打开原图</p>';
       actions.hidden = false;
     }
 
@@ -3683,6 +3705,7 @@
       const button = form.querySelector('button[type="submit"]');
       const prompt = combinedPrompt();
       const file = state.referenceFile;
+      const count = Number($('#imageCount').value) || 1;
       if (!$('#generationPrompt').value.trim()) {
         showNotice('请先描述想生成的主体或场景。', 'error');
         return;
@@ -3700,9 +3723,10 @@
           body.append('image', file);
           body.append('response_format', 'url');
           body.append('async', 'true');
+          body.append('n', String(count));
           task = await api('/v1/images/edits', { method: 'POST', body });
         } else {
-          task = await api('/v1/images/tasks', { method: 'POST', body: { prompt, response_format: 'url' } });
+          task = await api('/v1/images/tasks', { method: 'POST', body: { prompt, response_format: 'url', n: count } });
         }
         setRunStatus(task);
         const done = await pollTask(task.id || task.task_id);
