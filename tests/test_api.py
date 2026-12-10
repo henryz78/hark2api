@@ -174,3 +174,88 @@ def test_admin_clear_tasks_keeps_active(api):
     assert appmod.tasks.get(active) is not None
     assert appmod.tasks.get(done) is None
     appmod.tasks.remove(active)
+
+
+PNG = b"\x89PNG\r\n\x1a\nfake"
+DATA_URL = "data:image/png;base64," + __import__("base64").b64encode(PNG).decode()
+
+
+def image_part(url=DATA_URL):
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def test_chat_with_image(api, monkeypatch):
+    seen = fake_run(monkeypatch, text="a cat")
+    response = api.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "what is this?"}, image_part(),
+    ]}]})
+    assert response.status_code == 200
+    assert seen["prompt"] == "what is this?"
+    assert seen["input_attachments"] == [("image-1.png", "image/png", PNG)]
+
+
+def test_chat_image_only_gets_default_prompt(api, monkeypatch):
+    seen = fake_run(monkeypatch)
+    api.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": [image_part()]}]})
+    assert seen["prompt"] == appmod.IMAGE_ONLY_PROMPT
+    assert len(seen["input_attachments"]) == 1
+
+
+def test_chat_keeps_most_recent_images(api, monkeypatch):
+    monkeypatch.setattr(appmod.CFG, "max_input_images", 2)
+    seen = fake_run(monkeypatch)
+    api.post("/v1/chat/completions", json={"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "first"}, image_part()]},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": [{"type": "text", "text": "compare"}, image_part(), image_part()]},
+    ]})
+    assert seen["prompt"] == (
+        "USER:\nfirst\n[图片已省略]\n\nASSISTANT:\nok\n\nUSER:\ncompare\n[图片1]\n[图片2]\n\nASSISTANT:"
+    )
+    assert len(seen["input_attachments"]) == 2
+
+
+def test_chat_can_reference_generated_media(api, monkeypatch):
+    attachment = _image_attachment()[0]
+    seen = fake_run(monkeypatch)
+    api.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "edit"}, image_part(f"http://testserver/v1/media/{attachment['filename']}"),
+    ]}]})
+    assert seen["input_attachments"][0][2] == Path(attachment["path"]).read_bytes()
+
+
+def test_chat_bad_image_is_rejected_before_upstream(api, monkeypatch):
+    seen = fake_run(monkeypatch)
+    response = api.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "hi"}, image_part("data:text/plain;base64,aGk="),
+    ]}]})
+    assert response.status_code == 422
+    assert "image 1" in response.json()["error"]["message"]
+    assert seen == {}
+
+
+def test_chat_image_input_can_be_disabled(api, monkeypatch):
+    monkeypatch.setattr(appmod.CFG, "max_input_images", 0)
+    fake_run(monkeypatch)
+    response = api.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": [image_part()]}]})
+    assert response.status_code == 422
+
+
+def test_responses_with_input_image(api, monkeypatch):
+    seen = fake_run(monkeypatch, text="a cat")
+    body = api.post("/v1/responses", json={"input": [{"role": "user", "content": [
+        {"type": "input_text", "text": "describe"},
+        {"type": "input_image", "image_url": DATA_URL},
+    ]}]}).json()
+    assert body["output_text"] == "a cat"
+    assert seen["prompt"] == "describe"
+    assert len(seen["input_attachments"]) == 1
+
+
+def test_streaming_chat_passes_images(api, monkeypatch):
+    seen = fake_run(monkeypatch, deltas=["ok"])
+    with api.stream("POST", "/v1/chat/completions", json={"stream": True, "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}, image_part()]},
+    ]}) as response:
+        response.read()
+    assert len(seen["input_attachments"]) == 1

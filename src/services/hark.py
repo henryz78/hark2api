@@ -523,17 +523,26 @@ class HarkClient:
         on_status: Callable[[str], None] | None = None,
         require_attachment: bool = False,
         input_attachment: tuple[str, str, bytes] | None = None,
+        input_attachments: list[tuple[str, str, bytes]] | None = None,
     ) -> HarkResult:
+        """Send one prompt in a new conversation and wait for the finished reply.
+
+        ``input_attachments`` are (filename, media type, bytes) uploaded with
+        the message; ``input_attachment`` is the single-file shorthand.
+        """
+        files = list(input_attachments or [])
+        if input_attachment:
+            files.insert(0, input_attachment)
         timeout = int(timeout or self.cfg.chat_timeout)
         deadline = time.monotonic() + timeout
         sent = False
         try:
             user_id = self.get_user_id()
             conversation_id = self.create_conversation()
-            attachments = None
-            if input_attachment:
-                filename, media_type, content = input_attachment
-                attachments = [self.upload_attachment(conversation_id, content, filename, media_type)]
+            attachments = [
+                self.upload_attachment(conversation_id, content, filename, media_type)
+                for filename, media_type, content in files
+            ] or None
             message_id = self.send_message(conversation_id, prompt, user_id, attachments)
             sent = True
             final_messages = self._wait_for_reply(conversation_id, message_id, deadline, on_text, on_status)

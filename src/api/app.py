@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field, model_validator
 from config import CFG, PROJECT_DIR
 from services.account_pool import HarkAccountPool
 from services.hark import HarkAuthError, HarkBusyError, HarkError, HarkGenerationError, HarkNetworkError
+from services.input_images import InputImage, InputImageError, load_image
 from storage.media import cleanup_media, media_files, start_media_janitor
 from storage.task_store import TaskStore
 
@@ -212,34 +213,97 @@ STYLE_EXTRACTION_PROMPT = """
 """.strip()
 
 
+IMAGE_ONLY_PROMPT = "请描述这张图片。"
+OMITTED_IMAGE = "[图片已省略]"
+
+
+def _part_text(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict) and isinstance(item.get("text"), str):
+        return item["text"]
+    return ""
+
+
 def _content_text(content: Any) -> str:
+    if isinstance(content, list):
+        return "".join(_part_text(item) for item in content)
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                parts.append(item["text"])
-        return "".join(parts)
     return "" if content is None else str(content)
 
 
-def build_prompt(messages: list[ChatMessage]) -> str:
-    blocks = []
+def _image_url(part: Any) -> str | None:
+    """The URL of an image content part, or None when the part is not an image.
+
+    Chat Completions sends {"type": "image_url", "image_url": {"url": ...}};
+    the Responses API sends {"type": "input_image", "image_url": "..."}.
+    """
+    if not isinstance(part, dict) or part.get("type") not in {"image_url", "input_image"}:
+        return None
+    value = part.get("image_url")
+    if isinstance(value, dict):
+        value = value.get("url")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if part.get("file_id"):
+        raise HTTPException(422, "file_id images are not supported; send image_url")
+    raise HTTPException(422, "image content part is missing image_url")
+
+
+def flatten_messages(messages: list[ChatMessage], max_images: int) -> tuple[str, list[str]]:
+    """Flatten a conversation into one Hark prompt plus the image URLs it uses.
+
+    Only the most recent ``max_images`` images are kept, since clients resend
+    the whole history every turn; older ones become a placeholder. When
+    several images are kept, markers like [图片1] show where each one was.
+    """
+    rendered: list[tuple[str, list[str | int]]] = []
+    urls: list[str] = []
     for message in messages:
-        text = _content_text(message.content).strip()
+        parts = message.content if isinstance(message.content, list) else [message.content]
+        segments: list[str | int] = []
+        for part in parts:
+            url = _image_url(part)
+            if url is None:
+                segments.append(_part_text(part) if isinstance(part, (str, dict)) else _content_text(part))
+            else:
+                segments.append(len(urls))
+                urls.append(url)
+        rendered.append((message.role, segments))
+
+    if urls and max_images <= 0:
+        raise HTTPException(422, "image input is disabled")
+    keep_from = max(0, len(urls) - max_images)
+    kept = urls[keep_from:]
+
+    def marker(index: int) -> str:
+        if index < keep_from:
+            return OMITTED_IMAGE
+        return f"[图片{index - keep_from + 1}]" if len(kept) > 1 else ""
+
+    blocks: list[tuple[str, str]] = []
+    for role, segments in rendered:
+        if any(isinstance(segment, int) for segment in segments):
+            pieces = [marker(segment) if isinstance(segment, int) else segment.strip() for segment in segments]
+            text = "\n".join(piece for piece in pieces if piece)
+        else:
+            text = "".join(segments)
+        text = text.strip()
         if text:
-            blocks.append(f"{message.role.upper()}:\n{text}")
+            blocks.append((role, text))
+
     if not blocks:
+        if kept:
+            return IMAGE_ONLY_PROMPT, kept
         raise HTTPException(422, "messages must contain text")
-    if len(blocks) == 1 and messages[0].role == "user":
-        return _content_text(messages[0].content).strip()
-    return "\n\n".join(blocks) + "\n\nASSISTANT:"
+    if len(blocks) == 1 and blocks[0][0] == "user":
+        return blocks[0][1], kept
+    prompt = "\n\n".join(f"{role.upper()}:\n{text}" for role, text in blocks) + "\n\nASSISTANT:"
+    return prompt, kept
 
 
-def _responses_prompt(req: ResponsesRequest) -> str:
+def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
     messages: list[ChatMessage] = []
     if req.instructions:
         messages.append(ChatMessage(role="system", content=req.instructions))
@@ -253,9 +317,36 @@ def _responses_prompt(req: ResponsesRequest) -> str:
                 messages.append(ChatMessage(role=str(item["role"]), content=item.get("content")))
             elif isinstance(item, dict) and item.get("type") == "input_text":
                 messages.append(ChatMessage(role="user", content=item.get("text")))
+            elif isinstance(item, dict) and item.get("type") == "input_image":
+                messages.append(ChatMessage(role="user", content=[item]))
             elif isinstance(item, dict) and item.get("type") == "function_call_output":
                 messages.append(ChatMessage(role="user", content=str(item.get("output") or "")))
-    return build_prompt(messages)
+    return messages
+
+
+def _own_bases(request: Request) -> list[str]:
+    bases = [CFG.public_base.rstrip("/"), str(request.base_url).rstrip("/")]
+    return [base for index, base in enumerate(bases) if base and base not in bases[:index]]
+
+
+def chat_input(messages: list[ChatMessage], request: Request) -> tuple[str, list[InputImage]]:
+    """Prompt text and downloaded images for a chat or responses request."""
+    prompt, urls = flatten_messages(messages, CFG.max_input_images)
+    images: list[InputImage] = []
+    for index, url in enumerate(urls, 1):
+        try:
+            images.append(load_image(
+                url,
+                index,
+                limit=CFG.max_media_bytes,
+                timeout=max(CFG.request_timeout, 30),
+                allow_remote=CFG.remote_images,
+                own_bases=_own_bases(request),
+                media_dir=CFG.media_dir,
+            ))
+        except InputImageError as exc:
+            raise HTTPException(exc.status, f"image {index}: {exc}") from None
+    return prompt, images
 
 
 def _base_url(request: Request) -> str:
@@ -478,7 +569,13 @@ def _response_envelope(
         "error": error,
     }
 
-def _stream_completion(prompt: str, model: str, timeout: int | None, base_url: str):
+def _stream_completion(
+    prompt: str,
+    model: str,
+    timeout: int | None,
+    base_url: str,
+    images: list[InputImage] | None = None,
+):
     completion_id = "chatcmpl-" + uuid.uuid4().hex
     created = int(time.time())
     events: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -488,7 +585,7 @@ def _stream_completion(prompt: str, model: str, timeout: int | None, base_url: s
             def on_text(delta: str):
                 events.put(("delta", delta))
 
-            result = client.run(prompt, timeout=timeout, on_text=on_text)
+            result = client.run(prompt, timeout=timeout, on_text=on_text, input_attachments=images)
             attachment_text = client.attachment_markdown(result.attachments, base_url)
             if attachment_text:
                 events.put(("delta", ("\n\n" if result.text else "") + attachment_text))
@@ -514,7 +611,13 @@ def _stream_completion(prompt: str, model: str, timeout: int | None, base_url: s
             break
 
 
-def _stream_response(prompt: str, model: str, timeout: int | None, base_url: str):
+def _stream_response(
+    prompt: str,
+    model: str,
+    timeout: int | None,
+    base_url: str,
+    images: list[InputImage] | None = None,
+):
     response_id = "resp_" + uuid.uuid4().hex
     message_id = "msg_" + uuid.uuid4().hex
     events: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -524,7 +627,7 @@ def _stream_response(prompt: str, model: str, timeout: int | None, base_url: str
             def on_text(delta: str):
                 events.put(("delta", delta))
 
-            result = client.run(prompt, timeout=timeout, on_text=on_text)
+            result = client.run(prompt, timeout=timeout, on_text=on_text, input_attachments=images)
             attachment_text = client.attachment_markdown(result.attachments, base_url)
             if attachment_text:
                 events.put(("delta", ("\n\n" if result.text else "") + attachment_text))
@@ -637,14 +740,14 @@ def models(_=Depends(auth)):
 
 @app.post("/v1/chat/completions")
 def chat_completions(req: ChatRequest, request: Request, _=Depends(auth)):
-    prompt = build_prompt(req.messages)
+    prompt, images = chat_input(req.messages, request)
     if req.stream:
         return StreamingResponse(
-            _stream_completion(prompt, req.model, req.timeout, _base_url(request)),
+            _stream_completion(prompt, req.model, req.timeout, _base_url(request), images),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
         )
-    result = client.run(prompt, timeout=req.timeout)
+    result = client.run(prompt, timeout=req.timeout, input_attachments=images)
     content = _completion_content(result, _base_url(request))
     return {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
             "created": int(time.time()), "model": req.model,
@@ -653,16 +756,16 @@ def chat_completions(req: ChatRequest, request: Request, _=Depends(auth)):
 
 @app.post("/v1/responses")
 def responses(req: ResponsesRequest, request: Request, _=Depends(auth)):
-    prompt = _responses_prompt(req)
+    prompt, images = chat_input(_responses_messages(req), request)
     response_id = "resp_" + uuid.uuid4().hex
     message_id = "msg_" + uuid.uuid4().hex
     if req.stream:
         return StreamingResponse(
-            _stream_response(prompt, req.model, req.timeout, _base_url(request)),
+            _stream_response(prompt, req.model, req.timeout, _base_url(request), images),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
         )
-    result = client.run(prompt, timeout=req.timeout)
+    result = client.run(prompt, timeout=req.timeout, input_attachments=images)
     content = _completion_content(result, _base_url(request))
     return _response_envelope(response_id, message_id, req.model, "completed", content)
 

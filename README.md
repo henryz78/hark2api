@@ -50,8 +50,8 @@
 
 | 能力 | 接口 | 说明 |
 | --- | --- | --- |
-| 文本对话 | `/v1/chat/completions` | 支持普通响应和 SSE 流式响应 |
-| Responses API | `/v1/responses` | 支持文本输入和流式响应 |
+| 文本对话 | `/v1/chat/completions` | 支持普通响应、SSE 流式响应和图片输入（识图） |
+| Responses API | `/v1/responses` | 支持文本、图片输入和流式响应 |
 | 文生图 | `/v1/images/generations` | 支持 URL、Base64 和异步任务 |
 | 图片编辑 | `/v1/images/edits` | `multipart/form-data`，每次一张参考图 |
 | 异步图片任务 | `/v1/images/tasks` | 支持轮询、持久化和 `Idempotency-Key` |
@@ -127,6 +127,8 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 | `HARK2API_QUEUE_TIMEOUT` | `300` | 所有账号都忙时，请求排队等待的最长秒数；超时返回 503 |
 | `HARK2API_QUOTA_COOLDOWN` | `60` | 账号遇到限流或额度不足（HTTP 429/402）后暂停调度的秒数 |
 | `HARK2API_ERROR_COOLDOWN` | `10` | 账号遇到网络错误或上游 5xx 后暂停调度的秒数 |
+| `HARK2API_MAX_INPUT_IMAGES` | `4` | 一次对话请求最多附带的图片数，超出时保留最新的几张；`0` 表示禁用图片输入 |
+| `HARK2API_REMOTE_IMAGES` | `true` | 是否允许服务端下载消息里的 http(s) 图片链接 |
 | `HARK2API_TASK_RETENTION_DAYS` | `30` | 已结束的任务记录保留天数，`0` 表示不按时间清理 |
 | `HARK2API_TASK_MAX_RECORDS` | `1000` | 最多保留的已结束任务记录数，`0` 表示不限 |
 | `HARK2API_MEDIA_RETENTION_DAYS` | `0` | 自动删除超过该天数的生成媒体文件，`0` 表示关闭（默认不自动删除） |
@@ -141,6 +143,22 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 - 在消息**发送给 Hark 之前**遇到 Cookie 失效、限流、额度不足、网络错误或上游 5xx，会自动换下一个账号重试。消息一旦发出就不再重试，避免重复生成、重复扣额度。
 - 轮询生成结果时遇到偶发的网络错误或 5xx 会继续轮询，连续失败 5 次才放弃。
 - `/admin/accounts` 返回每个账号的 `active_requests`（进行中请求数）和 `available_at`（冷却或额度恢复时间）；`/admin/status` 的 `accounts` 里有 `busy`、`active_requests`、`waiting`。
+
+## 图片输入（识图）
+
+`/v1/chat/completions` 和 `/v1/responses` 的消息内容里可以带图片，会作为附件随消息一起发给 Hark：
+
+```json
+{"role": "user", "content": [
+  {"type": "text", "text": "这张图里有什么？"},
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}
+]}
+```
+
+- 支持 base64 `data:` URL；本服务生成的 `/v1/media/...` 链接会直接读取本地文件，可以把生成结果再发回来继续处理。
+- 其他 http(s) 链接由服务端下载（可用 `HARK2API_REMOTE_IMAGES=false` 关闭）。下载不带 Hark Cookie，并拒绝指向内网、本机或云元数据等非公网地址的链接（重定向也会检查）。
+- 客户端每轮都会重发整段历史，所以只保留最近 `HARK2API_MAX_INPUT_IMAGES` 张图，更早的图片在提示词里显示为 `[图片已省略]`；保留多张时用 `[图片1]`、`[图片2]` 标出位置。只发图片不带文字时，默认提示词是“请描述这张图片。”
+- 暂不支持 `file_id` 形式的图片。
 
 ## 数据保留
 

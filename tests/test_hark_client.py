@@ -167,3 +167,18 @@ def test_parse_billing_summary():
     assert usage["daily"]["left"] == "0%"
     assert usage["monthly"]["remaining"] == 750
     assert usage["monthly"]["left"] == "75%"
+
+
+def test_uploads_every_input_attachment(monkeypatch, client):
+    uploaded, sent = [], {}
+    monkeypatch.setattr(client, "upload_attachment",
+                        lambda conv, content, name, media_type: uploaded.append(name) or {"name": name})
+    monkeypatch.setattr(client, "send_message",
+                        lambda conv, prompt, user, attachments=None: sent.update(attachments=attachments) or MESSAGE_ID)
+    script_history(monkeypatch, client, reply("ok"))
+
+    client.run("hi", input_attachment=("a.png", "image/png", b"a"),
+               input_attachments=[("b.png", "image/png", b"b")])
+
+    assert uploaded == ["a.png", "b.png"]
+    assert [item["name"] for item in sent["attachments"]] == ["a.png", "b.png"]

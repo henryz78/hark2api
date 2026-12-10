@@ -352,6 +352,7 @@ class HarkAccountPool:
         on_status: Callable[[str], None] | None = None,
         require_attachment: bool = False,
         input_attachment: tuple[str, str, bytes] | None = None,
+        input_attachments: list[tuple[str, str, bytes]] | None = None,
     ) -> HarkResult:
         tried: set[str] = set()
         last_error: HarkError | None = None
@@ -369,6 +370,7 @@ class HarkAccountPool:
                     on_status=on_status,
                     require_attachment=require_attachment,
                     input_attachment=input_attachment,
+                    input_attachments=input_attachments,
                 )
             except HarkError as exc:
                 self._record_failure(account, exc)

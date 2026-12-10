@@ -72,6 +72,10 @@ class Config:
     task_max_records: int = field(default_factory=lambda: int(_env("HARK2API_TASK_MAX_RECORDS", "1000")))
     # Generated media older than this many days is deleted in the background (0 disables).
     media_retention_days: float = field(default_factory=lambda: float(_env("HARK2API_MEDIA_RETENTION_DAYS", "0")))
+    # Images a chat request may attach (the most recent ones are kept).
+    max_input_images: int = field(default_factory=lambda: max(0, int(_env("HARK2API_MAX_INPUT_IMAGES", "4"))))
+    # Whether chat image parts may reference http(s) URLs that the server downloads.
+    remote_images: bool = field(default_factory=lambda: _env("HARK2API_REMOTE_IMAGES", "true").strip().lower() in {"1", "true", "yes", "on"})
     media_cleanup_interval: float = field(default_factory=lambda: float(_env("HARK2API_MEDIA_CLEANUP_INTERVAL", "3600")))
 
     @property
