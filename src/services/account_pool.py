@@ -8,6 +8,7 @@ before the message was sent (expired cookie, rate limit, quota, outage).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -18,6 +19,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .hark import QUOTA_STATUSES, HarkAuthError, HarkBusyError, HarkClient, HarkError, HarkResult
+
+
+log = logging.getLogger("hark2api.pool")
 
 
 def _cookie_header(account: dict[str, Any]) -> str:
@@ -316,7 +320,9 @@ class HarkAccountPool:
             return account
         if on_status:
             on_status("queued")
-        deadline = time.monotonic() + max(0.0, float(self.cfg.queue_timeout))
+        log.info("all usable accounts are busy; waiting for a free slot")
+        waited_from = time.monotonic()
+        deadline = waited_from + max(0.0, float(self.cfg.queue_timeout))
         with self.slots:
             self.waiting += 1
             try:
@@ -326,13 +332,16 @@ class HarkAccountPool:
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        log.warning("gave up after waiting %.0fs for a free account", time.monotonic() - waited_from)
                         raise HarkBusyError("all Hark accounts are busy; try again later")
                     # Wake up periodically too: accounts can be added or re-enabled.
                     self.slots.wait(min(remaining, 1.0))
             finally:
                 self.waiting -= 1
-        if account is not None and on_status:
-            on_status("waiting")
+        if account is not None:
+            log.info("account %s free after waiting %.1fs", account["id"], time.monotonic() - waited_from)
+            if on_status:
+                on_status("waiting")
         return account
 
     def _release(self, account_id: str) -> None:
@@ -362,6 +371,8 @@ class HarkAccountPool:
                 break
             account_id = str(account["id"])
             tried.add(account_id)
+            started = time.monotonic()
+            log.debug("dispatching to account %s", account_id)
             try:
                 result = self._client(account).run(
                     prompt,
@@ -375,13 +386,18 @@ class HarkAccountPool:
             except HarkError as exc:
                 self._record_failure(account, exc)
                 if exc.retryable and not exc.sent:
+                    log.warning("account %s failed before sending (%s: %s); trying another account",
+                                account_id, type(exc).__name__, exc)
                     last_error = exc
                     continue
+                log.warning("account %s failed after %.1fs (%s: %s)",
+                            account_id, time.monotonic() - started, type(exc).__name__, exc)
                 raise
             finally:
                 self._release(account_id)
             result.account_id = account_id
             self._mark_success(account)
+            log.info("account %s answered in %.1fs", account_id, time.monotonic() - started)
             return result
         if last_error is not None:
             raise last_error
@@ -390,8 +406,11 @@ class HarkAccountPool:
     def _record_failure(self, account: dict[str, Any], exc: HarkError) -> None:
         account_id = str(account["id"])
         if isinstance(exc, HarkAuthError):
+            log.warning("account %s failed authentication; marked unhealthy", account_id)
             self._mark_failure(account, str(exc))
         elif exc.status in QUOTA_STATUSES:
+            log.warning("account %s is rate limited or out of quota (HTTP %s); paused for %.0fs",
+                        account_id, exc.status, self.cfg.quota_cooldown)
             self.cooldown_until[account_id] = time.time() + float(self.cfg.quota_cooldown)
             self._start_usage_refresh(account_id)
         elif exc.retryable and not exc.sent:

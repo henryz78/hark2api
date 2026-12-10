@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import hmac
-import threading
 
 from fastapi import Header, HTTPException, Request
 
+from api.observability import spawn
 from config import CFG
 from services.account_pool import HarkAccountPool
 from storage.task_store import TaskStore
@@ -90,8 +90,4 @@ def schedule_usage_refresh(result, task_id: str | None = None) -> None:
                 usage_status=(usage or {}).get("status", "error"),
             )
 
-    threading.Thread(
-        target=worker,
-        daemon=True,
-        name=f"hark-usage-{account_id}",
-    ).start()
+    spawn(worker, name=f"hark-usage-{account_id}")

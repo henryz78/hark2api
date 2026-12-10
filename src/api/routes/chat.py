@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import queue
-import threading
 import time
 import uuid
 from typing import Any
@@ -12,6 +11,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
 from api.deps import auth, base_url, client
+from api.observability import spawn
 from api.prompts import _responses_messages, chat_input
 from api.schemas import ChatRequest, ResponsesRequest
 from config import CFG
@@ -114,7 +114,7 @@ def _stream_completion(
         except Exception as exc:  # the generator must report errors after headers are sent
             events.put(("error", exc))
 
-    threading.Thread(target=worker, daemon=True).start()
+    spawn(worker, name="hark-stream")
     yield _sse({"id": completion_id, "object": "chat.completion.chunk", "created": created,
                 "model": model, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
     while True:
@@ -156,7 +156,7 @@ def _stream_response(
         except Exception as exc:  # the generator must report errors after headers are sent
             events.put(("error", exc))
 
-    threading.Thread(target=worker, daemon=True).start()
+    spawn(worker, name="hark-stream")
     yield _response_event("response.created", {
         "type": "response.created",
         "response": _response_envelope(response_id, message_id, model, "in_progress"),

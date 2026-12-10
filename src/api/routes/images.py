@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import mimetypes
 import threading
 import time
@@ -15,6 +16,7 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Reque
 from fastapi.responses import FileResponse, JSONResponse
 
 from api.deps import auth, base_url, client, schedule_usage_refresh, tasks
+from api.observability import in_context, spawn
 from api.schemas import ImageRequest
 from config import CFG
 from services.hark import HarkGenerationError, HarkResult
@@ -22,6 +24,7 @@ from services.input_images import InputImage
 
 
 router = APIRouter()
+log = logging.getLogger("hark2api.images")
 
 
 def _image_data(images: list[dict[str, Any]], prompt: str, response_format: str, request: Request) -> list[dict[str, Any]]:
@@ -82,7 +85,7 @@ def run_images(
     results: list[HarkResult] = []
     errors: list[Exception] = []
     with ThreadPoolExecutor(max_workers=n, thread_name_prefix="hark-image") as executor:
-        for future in [executor.submit(one) for _ in range(n)]:
+        for future in [executor.submit(in_context(one)) for _ in range(n)]:
             try:
                 results.append(future.result())
             except Exception as exc:  # collected; raised below only if every run failed
@@ -247,7 +250,9 @@ def _queue_image(
                 usage_status="idle",
             )
             _refresh_usage_for(results, task_id)
+            log.info("image task %s completed: %s/%s runs in %.1fs", task_id, len(results), n, time.time() - started)
         except Exception as exc:
+            log.warning("image task %s failed: %s", task_id, exc)
             tasks.update(
                 task_id,
                 status="failed",
@@ -258,7 +263,8 @@ def _queue_image(
                 error=str(exc),
             )
 
-    threading.Thread(target=worker, daemon=True, name=f"hark-task-{task_id}").start()
+    log.info("image task %s queued (n=%s)", task_id, n)
+    spawn(worker, name=f"hark-task-{task_id}")
     return JSONResponse(status_code=202, content={
         "id": task_id,
         "task_id": task_id,

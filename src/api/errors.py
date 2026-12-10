@@ -1,11 +1,16 @@
 """Map upstream and validation errors to HTTP responses."""
 from __future__ import annotations
 
+import logging
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from services.hark import HarkAuthError, HarkBusyError, HarkError, HarkGenerationError, HarkNetworkError
+
+
+log = logging.getLogger("hark2api.errors")
 
 
 def _error_type(status: int) -> str:
@@ -46,15 +51,18 @@ async def validation_error(request: Request, exc: RequestValidationError):
 
 
 async def auth_error(request: Request, exc: HarkAuthError):
+    log.warning("%s %s failed: %s", request.method, request.url.path, exc)
     return openai_error(str(exc), 401) if request.url.path.startswith("/v1/") else JSONResponse(status_code=401, content={"detail": str(exc)})
 
 
 async def generation_error(request: Request, exc: HarkGenerationError):
+    log.warning("%s %s failed: %s", request.method, request.url.path, exc)
     status = 504 if "timed out" in str(exc).lower() else 502
     return openai_error(str(exc), status) if request.url.path.startswith("/v1/") else JSONResponse(status_code=status, content={"detail": str(exc)})
 
 
 async def busy_error(request: Request, exc: HarkBusyError):
+    log.warning("%s %s failed: %s", request.method, request.url.path, exc)
     headers = {"Retry-After": "5"}
     if request.url.path.startswith("/v1/"):
         response = openai_error(str(exc), 503)
@@ -64,10 +72,12 @@ async def busy_error(request: Request, exc: HarkBusyError):
 
 
 async def network_error(request: Request, exc: HarkNetworkError):
+    log.warning("%s %s failed: %s", request.method, request.url.path, exc)
     return openai_error(str(exc), 502) if request.url.path.startswith("/v1/") else JSONResponse(status_code=502, content={"detail": str(exc)})
 
 
 async def upstream_error(request: Request, exc: HarkError):
+    log.warning("%s %s failed: %s", request.method, request.url.path, exc)
     return openai_error(str(exc), 502) if request.url.path.startswith("/v1/") else JSONResponse(status_code=502, content={"detail": str(exc)})
 
 

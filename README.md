@@ -122,6 +122,7 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 | `HARK2API_PORT` | `18611` | 服务监听端口 |
 | `HARK2API_PUBLIC_BASE` | 空 | 对外访问地址，反向代理部署时设置 |
 | `HARK2API_CHAT_TIMEOUT` | `300` | 对话和图片请求超时秒数 |
+| `HARK2API_LOG_LEVEL` | `INFO` | 日志级别；`DEBUG` 会额外记录 GET 请求和每次分配账号 |
 | `HARK2API_SSE_KEEPALIVE` | `15` | 流式响应等待期间发送心跳的间隔秒数，防止反向代理断开空闲连接；`0` 关闭 |
 | `HARK2API_TASK_QUEUE_LIMIT` | `8` | 未结束图片任务队列上限 |
 | `HARK2API_MAX_MEDIA_BYTES` | `134217728` | 单个媒体文件大小上限 |
@@ -171,6 +172,10 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 
 - 任务记录：新建任务时自动清理超过 `HARK2API_TASK_RETENTION_DAYS` 天或超出 `HARK2API_TASK_MAX_RECORDS` 条的**已结束**任务，排队中和处理中的任务不会被清理。`Idempotency-Key` 在任务记录保留期内有效。
 - 媒体文件：设置 `HARK2API_MEDIA_RETENTION_DAYS` 后，服务启动时和之后每隔 `HARK2API_MEDIA_CLEANUP_INTERVAL` 秒清理一次过期文件；下载中断留下的 `.part` 临时文件超过 1 小时也会被清理。图片被清理后，以 `b64_json` 查询对应任务会返回 `410`。
+
+## 日志
+
+日志输出到标准错误，每行带请求 ID，例如 `[demo-1]`。请求可以通过 `X-Request-ID` 头传入自己的 ID，响应头会原样返回。同一请求在后台线程（流式输出、异步任务、并行生图）里的日志也带同一个 ID。日志记录方法、路径、状态码、耗时、所用账号 ID、换号与出错原因，**不记录**提示词、图片和 Cookie。启动时如果没设 Key 又监听在非本机地址，会打印警告。
 
 ## 开发
 
