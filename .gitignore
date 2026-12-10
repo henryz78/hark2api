@@ -7,7 +7,6 @@ venv/
 .venv/
 /data/
 /test/
-/tests/
 /DESIGN.md
 .playwright-mcp/
 artifacts/
