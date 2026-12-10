@@ -114,6 +114,7 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `HARK2API_KEY` | 空 | API 鉴权 Key；为空时不启用鉴权 |
+| `HARK2API_ADMIN_KEY` | 空 | 控制台和 `/admin/*` 专用 Key；为空时沿用 `HARK2API_KEY`。管理接口能导出账号 Cookie，把 API Key 分享给别人时务必单独设置 |
 | `HARK2API_COOKIE` | 空 | 完整 Cookie 或 session token |
 | `HARK2API_COOKIE_FILE` | 空 | Cookie 文件路径，优先于 `HARK2API_COOKIE` |
 | `HARK2API_UPSTREAM` | `https://hark.com` | Hark 上游地址 |
@@ -121,6 +122,7 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 | `HARK2API_PORT` | `18611` | 服务监听端口 |
 | `HARK2API_PUBLIC_BASE` | 空 | 对外访问地址，反向代理部署时设置 |
 | `HARK2API_CHAT_TIMEOUT` | `300` | 对话和图片请求超时秒数 |
+| `HARK2API_SSE_KEEPALIVE` | `15` | 流式响应等待期间发送心跳的间隔秒数，防止反向代理断开空闲连接；`0` 关闭 |
 | `HARK2API_TASK_QUEUE_LIMIT` | `8` | 未结束图片任务队列上限 |
 | `HARK2API_MAX_MEDIA_BYTES` | `134217728` | 单个媒体文件大小上限 |
 | `HARK2API_ACCOUNT_CONCURRENCY` | `1` | 每个账号同时处理的请求数 |
@@ -135,7 +137,7 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 | `HARK2API_MEDIA_RETENTION_DAYS` | `0` | 自动删除超过该天数的生成媒体文件，`0` 表示关闭（默认不自动删除） |
 | `HARK2API_MEDIA_CLEANUP_INTERVAL` | `3600` | 媒体自动清理的执行间隔秒数 |
 
-控制台设置页中的 API Key 只保存到当前浏览器的 `sessionStorage`，不会写入服务端文件。
+控制台设置页中的 Key 只保存到当前浏览器的 `sessionStorage`，不会写入服务端文件。设置了 `HARK2API_ADMIN_KEY` 时，控制台里填管理 Key（它同样可以调用 `/v1/*`）。
 
 ## 多账号调度
 

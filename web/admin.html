@@ -2966,7 +2966,7 @@
         <section class="settings-row">
           <div><h2>API Key</h2></div>
           <div class="settings-control settings-key-control">
-            <div class="field"><label for="apiKey">当前会话 API Key</label><input id="apiKey" type="password" autocomplete="off" placeholder="未设置时留空"></div>
+            <div class="field"><label for="apiKey">当前会话 Key</label><input id="apiKey" type="password" autocomplete="off" placeholder="服务未设置 Key 时留空；设置了 HARK2API_ADMIN_KEY 时填管理 Key"></div>
             <div class="settings-actions"><button id="saveKey" class="button primary" type="button">保存设置</button></div>
           </div>
         </section>
@@ -3139,7 +3139,7 @@
       setHealth('服务在线', 'good');
       setText('#upstreamState', data.upstream || '--');
       setText('#cookieState', data.cookie_configured ? '已配置' : '未配置');
-      setText('#keyState', data.api_key_enabled ? '已启用' : '未启用');
+      setText('#keyState', data.admin_key_separate ? 'API 与管理 Key 分开' : (data.api_key_enabled ? '已启用' : '未启用'));
       setText('#mediaState', `${media.count || 0} 个文件，${formatBytes(media.bytes)}`);
       setText('#metricAccounts', accounts.total || 0);
       const activity = [`${accounts.enabled || 0} 个启用`];

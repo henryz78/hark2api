@@ -52,6 +52,8 @@ class Config:
         "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
     ))
     api_key: str = field(default_factory=lambda: _env("HARK2API_KEY", ""))
+    # Guards /admin/* (accounts, cookie export, cleanup). Falls back to api_key when empty.
+    admin_key: str = field(default_factory=lambda: _env("HARK2API_ADMIN_KEY", ""))
     public_base: str = field(default_factory=lambda: _env("HARK2API_PUBLIC_BASE", ""))
     request_timeout: int = field(default_factory=lambda: int(_env("HARK2API_REQUEST_TIMEOUT", "30")))
     chat_timeout: int = field(default_factory=lambda: int(_env("HARK2API_CHAT_TIMEOUT", "300")))
@@ -59,6 +61,8 @@ class Config:
     settle_seconds: float = field(default_factory=lambda: float(_env("HARK2API_SETTLE_SECONDS", "1.5")))
     max_media_bytes: int = field(default_factory=lambda: int(_env("HARK2API_MAX_MEDIA_BYTES", str(128 * 1024 * 1024))))
     task_queue_limit: int = field(default_factory=lambda: int(_env("HARK2API_TASK_QUEUE_LIMIT", "8")))
+    # Seconds between SSE comment heartbeats while a stream waits for Hark (0 disables).
+    sse_keepalive: float = field(default_factory=lambda: float(_env("HARK2API_SSE_KEEPALIVE", "15")))
     # Requests one Hark account runs at the same time.
     account_concurrency: int = field(default_factory=lambda: max(1, int(_env("HARK2API_ACCOUNT_CONCURRENCY", "1"))))
     # Seconds a request may wait for a free account before failing with 503.

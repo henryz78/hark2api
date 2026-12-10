@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
-from api.deps import auth, base_url, client, schedule_usage_refresh, tasks
+from api.deps import admin_auth, admin_keys, base_url, client, schedule_usage_refresh, tasks
 from api.routes.images import public_task
 from api.schemas import AccountCreateRequest, AccountPatchRequest, MediaCleanupRequest
 from config import CFG
@@ -51,12 +51,12 @@ def _media_items(request: Request) -> list[dict[str, Any]]:
 
 
 @router.get("/admin/accounts")
-def admin_accounts(_=Depends(auth)):
+def admin_accounts(_=Depends(admin_auth)):
     return {"accounts": client.list_accounts(), "stats": client.stats()}
 
 
 @router.get("/admin/accounts/export")
-def admin_export_accounts(ids: str | None = None, _=Depends(auth)):
+def admin_export_accounts(ids: str | None = None, _=Depends(admin_auth)):
     selected = {item.strip() for item in (ids or "").split(",") if item.strip()}
     return JSONResponse(
         content=client.export_accounts(selected or None),
@@ -68,7 +68,7 @@ def admin_export_accounts(ids: str | None = None, _=Depends(auth)):
 
 
 @router.post("/admin/accounts")
-def admin_add_account(req: AccountCreateRequest, _=Depends(auth)):
+def admin_add_account(req: AccountCreateRequest, _=Depends(admin_auth)):
     try:
         return client.add_account(req.label, req.cookie_header)
     except ValueError as exc:
@@ -82,7 +82,7 @@ def admin_add_account(req: AccountCreateRequest, _=Depends(auth)):
 @router.post("/admin/style-prompt")
 def admin_style_prompt(
     image: UploadFile = File(...),
-    _=Depends(auth),
+    _=Depends(admin_auth),
 ):
     filename = Path(image.filename or "reference.png").name or "reference.png"
     media_type = (image.content_type or mimetypes.guess_type(filename)[0] or "").split(";", 1)[0].lower()
@@ -104,7 +104,7 @@ def admin_style_prompt(
 
 
 @router.patch("/admin/accounts/{account_id}")
-def admin_update_account(account_id: str, req: AccountPatchRequest, _=Depends(auth)):
+def admin_update_account(account_id: str, req: AccountPatchRequest, _=Depends(admin_auth)):
     try:
         account = client.update_account(account_id, **req.model_dump(exclude_unset=True))
     except ValueError as exc:
@@ -119,14 +119,14 @@ def admin_update_account(account_id: str, req: AccountPatchRequest, _=Depends(au
 
 
 @router.delete("/admin/accounts/{account_id}")
-def admin_delete_account(account_id: str, _=Depends(auth)):
+def admin_delete_account(account_id: str, _=Depends(admin_auth)):
     if not client.delete_account(account_id):
         raise HTTPException(404, "account not found")
     return {"ok": True, "deleted": account_id}
 
 
 @router.post("/admin/accounts/{account_id}/test")
-def admin_test_account(account_id: str, _=Depends(auth)):
+def admin_test_account(account_id: str, _=Depends(admin_auth)):
     try:
         result = client.test_account(account_id)
     except KeyError:
@@ -135,7 +135,7 @@ def admin_test_account(account_id: str, _=Depends(auth)):
 
 
 @router.post("/admin/accounts/{account_id}/usage")
-def admin_refresh_usage(account_id: str, _=Depends(auth)):
+def admin_refresh_usage(account_id: str, _=Depends(admin_auth)):
     try:
         return client.refresh_usage(
             account_id,
@@ -146,12 +146,12 @@ def admin_refresh_usage(account_id: str, _=Depends(auth)):
 
 
 @router.get("/admin/tasks")
-def admin_tasks(limit: int = 50, _=Depends(auth)):
+def admin_tasks(limit: int = 50, _=Depends(admin_auth)):
     return {"tasks": [public_task(task) for task in tasks.list(max(1, min(limit, 200)))]}
 
 
 @router.delete("/admin/tasks/{task_id}")
-def admin_delete_task(task_id: str, _=Depends(auth)):
+def admin_delete_task(task_id: str, _=Depends(admin_auth)):
     task = tasks.get(task_id)
     if task is None:
         raise HTTPException(404, "task not found")
@@ -162,23 +162,23 @@ def admin_delete_task(task_id: str, _=Depends(auth)):
 
 
 @router.post("/admin/tasks/clear")
-def admin_clear_tasks(_=Depends(auth)):
+def admin_clear_tasks(_=Depends(admin_auth)):
     return {"ok": True, "removed": tasks.clear_finished()}
 
 
 @router.get("/admin/media")
-def admin_media(request: Request, _=Depends(auth)):
+def admin_media(request: Request, _=Depends(admin_auth)):
     items = _media_items(request)
     return {"media": items, "count": len(items), "bytes": sum(item["bytes"] for item in items)}
 
 
 @router.post("/admin/media/cleanup")
-def admin_cleanup_media(req: MediaCleanupRequest, _=Depends(auth)):
+def admin_cleanup_media(req: MediaCleanupRequest, _=Depends(admin_auth)):
     return cleanup_media(CFG.media_dir, req.max_age_seconds, dry_run=req.dry_run)
 
 
 @router.delete("/admin/media/{name}")
-def admin_delete_media(name: str, _=Depends(auth)):
+def admin_delete_media(name: str, _=Depends(admin_auth)):
     if Path(name).name != name or name == ".gitkeep":
         raise HTTPException(400, "invalid media filename")
     path = Path(CFG.media_dir) / name
@@ -192,7 +192,7 @@ def admin_delete_media(name: str, _=Depends(auth)):
 
 
 @router.get("/admin/status")
-def admin_status(_=Depends(auth)):
+def admin_status(_=Depends(admin_auth)):
     cookie_count = client.cookie_count()
     media = media_files(CFG.media_dir)
     return {
@@ -200,6 +200,8 @@ def admin_status(_=Depends(auth)):
         "upstream": CFG.upstream,
         "cookie_configured": cookie_count > 0,
         "api_key_enabled": bool(CFG.api_key),
+        "admin_key_enabled": bool(admin_keys()),
+        "admin_key_separate": bool(CFG.admin_key),
         "accounts": client.stats(),
         "media": {"count": len(media), "bytes": sum(path.stat().st_size for path in media)},
     }

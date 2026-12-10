@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from api.deps import auth, base_url, client
 from api.prompts import _responses_messages, chat_input
 from api.schemas import ChatRequest, ResponsesRequest
+from config import CFG
 from services.input_images import InputImage
 
 
@@ -35,6 +36,24 @@ def _completion_content(result, base_url: str) -> str:
     if attachments:
         parts.append(attachments)
     return "\n\n".join(parts)
+
+
+KEEPALIVE = ": keep-alive\n\n"
+
+
+def _next_event(events: queue.Queue):
+    """Wait for the worker's next event, emitting SSE comments while idle.
+
+    Reverse proxies (nginx, Cloudflare) drop connections that stay silent
+    for about a minute, and Hark can take longer than that to start
+    answering; comment lines keep the connection open and clients ignore them.
+    """
+    interval = CFG.sse_keepalive if CFG.sse_keepalive > 0 else None
+    while True:
+        try:
+            return events.get(timeout=interval)
+        except queue.Empty:
+            yield KEEPALIVE
 
 
 def _sse(data: dict[str, Any]) -> str:
@@ -99,7 +118,7 @@ def _stream_completion(
     yield _sse({"id": completion_id, "object": "chat.completion.chunk", "created": created,
                 "model": model, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
     while True:
-        kind, value = events.get()
+        kind, value = yield from _next_event(events)
         if kind == "delta":
             yield _sse({"id": completion_id, "object": "chat.completion.chunk", "created": created,
                         "model": model, "choices": [{"index": 0, "delta": {"content": value}, "finish_reason": None}]})
@@ -156,7 +175,7 @@ def _stream_response(
     })
     full = ""
     while True:
-        kind, value = events.get()
+        kind, value = yield from _next_event(events)
         if kind == "delta":
             full += value
             yield _response_event("response.output_text.delta", {

@@ -357,3 +357,39 @@ def test_edits_with_n_reuse_the_reference(api, monkeypatch):
     ).json()
     assert len(body["data"]) == 2
     assert calls == [("ref.png", "image/png", PNG)] * 2
+
+
+@pytest.mark.parametrize("api_key,admin_key,header,v1,admin", [
+    ("", "", None, 200, 200),                  # no keys: everything open
+    ("api", "", "api", 200, 200),              # one key guards both, as before
+    ("api", "", None, 401, 401),
+    ("api", "adm", "api", 200, 401),           # API key cannot reach the console
+    ("api", "adm", "adm", 200, 200),           # admin key works everywhere
+    ("api", "adm", "nope", 401, 401),
+    ("", "adm", None, 200, 401),               # open API, protected console
+])
+def test_api_and_admin_keys(api, monkeypatch, api_key, admin_key, header, v1, admin):
+    monkeypatch.setattr(CFG, "api_key", api_key)
+    monkeypatch.setattr(CFG, "admin_key", admin_key)
+    headers = {"Authorization": f"Bearer {header}"} if header else {}
+    assert api.get("/v1/models", headers=headers).status_code == v1
+    assert api.get("/admin/accounts/export", headers=headers).status_code == admin
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "stream": True}),
+    ("/v1/responses", {"input": "hi", "stream": True}),
+])
+def test_streams_send_keepalive_while_waiting(api, monkeypatch, path, body):
+    monkeypatch.setattr(CFG, "sse_keepalive", 0.05)
+
+    def slow_run(prompt, timeout=None, on_text=None, **kwargs):
+        time.sleep(0.3)
+        on_text("done")
+        return HarkResult("conv", "msg", "done", [], account_id="acc")
+
+    monkeypatch.setattr(appmod.client, "run", slow_run)
+    with api.stream("POST", path, json=body) as response:
+        lines = list(response.iter_lines())
+    assert lines.count(": keep-alive") >= 2
+    assert any('"done"' in line for line in lines)

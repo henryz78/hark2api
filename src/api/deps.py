@@ -20,14 +20,43 @@ tasks = TaskStore(
 )
 
 
-def auth(authorization: str | None = Header(default=None)):
-    if not CFG.api_key:
-        return True
+def _bearer(authorization: str | None) -> str:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(401, "missing Authorization: Bearer <key>")
-    supplied = authorization[len("bearer "):].strip()
-    if not hmac.compare_digest(supplied.encode(), CFG.api_key.encode()):
+    return authorization[len("bearer "):].strip()
+
+
+def _matches(supplied: str, keys: list[str]) -> bool:
+    # Compare against every key so timing does not reveal which one matched.
+    matched = False
+    for key in keys:
+        matched |= hmac.compare_digest(supplied.encode(), key.encode())
+    return matched
+
+
+def admin_keys() -> list[str]:
+    """Keys allowed on /admin/*: the admin key, or the API key when none is set."""
+    key = CFG.admin_key or CFG.api_key
+    return [key] if key else []
+
+
+def auth(authorization: str | None = Header(default=None)):
+    """API access (/v1/*). Open when HARK2API_KEY is empty; the admin key also works."""
+    if not CFG.api_key:
+        return True
+    keys = [key for key in (CFG.api_key, CFG.admin_key) if key]
+    if not _matches(_bearer(authorization), keys):
         raise HTTPException(401, "invalid API key")
+    return True
+
+
+def admin_auth(authorization: str | None = Header(default=None)):
+    """Console access (/admin/*), which can read and export account cookies."""
+    keys = admin_keys()
+    if not keys:
+        return True
+    if not _matches(_bearer(authorization), keys):
+        raise HTTPException(401, "invalid admin key")
     return True
 
 
