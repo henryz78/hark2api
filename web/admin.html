@@ -3101,8 +3101,33 @@
     function accountState(account) {
       if (!account.enabled) return ['已禁用', ''];
       if (account.ok === false) return ['认证失败', 'bad'];
+      if (quotaExhausted(account)) return ['额度用尽', 'warn'];
+      if (pausedUntil(account)) return ['暂停调度', 'warn'];
       if (account.ok === true) return ['正常', 'good'];
       return ['待验证', 'warn'];
+    }
+
+    function quotaExhausted(account) {
+      const usage = account.usage;
+      if (usage?.status !== 'ready') return false;
+      const now = Date.now();
+      return [usage.daily, usage.monthly].some((meter) => meter
+        && Number(meter.remaining) <= 0
+        && new Date(meter.reset_at).getTime() > now);
+    }
+
+    function pausedUntil(account) {
+      const until = Number(account.available_at || 0) * 1000;
+      return until > Date.now() ? until : 0;
+    }
+
+    function accountActivity(account) {
+      const parts = [];
+      const active = Number(account.active_requests || 0);
+      if (active > 0) parts.push(`处理中 ${active}`);
+      const until = account.enabled && account.ok !== false ? pausedUntil(account) : 0;
+      if (until) parts.push(`${formatResetTime(until)} 恢复`);
+      return parts.length ? '<span class="sub-cell">' + escapeHtml(parts.join(' · ')) + '</span>' : '';
     }
 
     function setText(selector, value) { $(selector).textContent = value == null ? '--' : value; }
@@ -3117,7 +3142,10 @@
       setText('#keyState', data.api_key_enabled ? '已启用' : '未启用');
       setText('#mediaState', `${media.count || 0} 个文件，${formatBytes(media.bytes)}`);
       setText('#metricAccounts', accounts.total || 0);
-      setText('#metricAccountsMeta', `${accounts.enabled || 0} 个启用`);
+      const activity = [`${accounts.enabled || 0} 个启用`];
+      if (accounts.busy) activity.push(`${accounts.busy} 个处理中`);
+      if (accounts.waiting) activity.push(`排队 ${accounts.waiting}`);
+      setText('#metricAccountsMeta', activity.join(' · '));
       setText('#metricHealthy', accounts.healthy || 0);
       setText('#metricHealthyMeta', `${accounts.error || 0} 个需检查`);
       setText('#metricMedia', media.count || 0);
@@ -3225,7 +3253,7 @@
         const checked = state.selectedAccounts.has(String(account.id)) ? ' checked' : '';
         return '<tr>' +
           '<td data-label="账号"><div class="account-main"><input class="account-select" type="checkbox" data-account-select="' + accountId + '" aria-label="选择 ' + escapeHtml(email) + '"' + checked + '><div><span class="account-email" title="' + escapeHtml(email) + '">' + escapeHtml(email) + '</span><span class="sub-cell">' + escapeHtml(name) + '</span></div></div></td>' +
-          '<td data-label="状态"><span class="badge ' + tone + '">' + label + '</span></td>' +
+          '<td data-label="状态"><span class="badge ' + tone + '">' + label + '</span>' + accountActivity(account) + '</td>' +
           '<td data-label="套餐" class="plan-cell">' + renderPlan(account) + '</td>' +
           '<td data-label="额度" class="quota-cell">' + renderQuota(account) + '</td>' +
           '<td data-label="重置" class="reset-cell">' + renderReset(account) + '</td>' +
@@ -3778,6 +3806,12 @@
 
     refreshAll();
     setInterval(() => { if (state.view === 'overview') refreshSection('overview'); }, 30000);
+    // Keep account activity current without disturbing an open menu or a hidden tab.
+    setInterval(() => {
+      if (state.view !== 'accounts' || document.hidden) return;
+      if (document.querySelector('[data-more-trigger][aria-expanded="true"]')) return;
+      loadAccounts().catch(() => {});
+    }, 10000);
   </script>
 </body>
 </html>
