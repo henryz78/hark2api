@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from config import CFG, PROJECT_DIR
 from services.account_pool import HarkAccountPool
-from services.hark import HarkAuthError, HarkError, HarkGenerationError, HarkNetworkError
+from services.hark import HarkAuthError, HarkBusyError, HarkError, HarkGenerationError, HarkNetworkError
 from storage.task_store import TaskStore
 
 
@@ -46,6 +46,8 @@ def _error_type(status: int) -> str:
         return "timeout_error"
     if status == 501:
         return "not_implemented_error"
+    if status == 503:
+        return "overloaded_error"
     if status >= 500:
         return "server_error"
     return "invalid_request_error"
@@ -83,6 +85,16 @@ async def auth_error(request: Request, exc: HarkAuthError):
 async def generation_error(request: Request, exc: HarkGenerationError):
     status = 504 if "timed out" in str(exc).lower() else 502
     return _openai_error(str(exc), status) if request.url.path.startswith("/v1/") else JSONResponse(status_code=status, content={"detail": str(exc)})
+
+
+@app.exception_handler(HarkBusyError)
+async def busy_error(request: Request, exc: HarkBusyError):
+    headers = {"Retry-After": "5"}
+    if request.url.path.startswith("/v1/"):
+        response = _openai_error(str(exc), 503)
+        response.headers.update(headers)
+        return response
+    return JSONResponse(status_code=503, content={"detail": str(exc)}, headers=headers)
 
 
 @app.exception_handler(HarkNetworkError)
@@ -740,6 +752,7 @@ def _public_task(task: dict[str, Any]) -> dict[str, Any]:
 
 def _task_phase(stage: str) -> str:
     return {
+        "queued": "排队等待空闲账号",
         "waiting": "等待 Hark 响应",
         "generating": "Hark 生成中",
         "finalizing": "整理结果",

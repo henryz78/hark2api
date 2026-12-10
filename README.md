@@ -123,8 +123,29 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 | `HARK2API_CHAT_TIMEOUT` | `300` | 对话和图片请求超时秒数 |
 | `HARK2API_TASK_QUEUE_LIMIT` | `8` | 未结束图片任务队列上限 |
 | `HARK2API_MAX_MEDIA_BYTES` | `134217728` | 单个媒体文件大小上限 |
+| `HARK2API_ACCOUNT_CONCURRENCY` | `1` | 每个账号同时处理的请求数 |
+| `HARK2API_QUEUE_TIMEOUT` | `300` | 所有账号都忙时，请求排队等待的最长秒数；超时返回 503 |
+| `HARK2API_QUOTA_COOLDOWN` | `60` | 账号遇到限流或额度不足（HTTP 429/402）后暂停调度的秒数 |
+| `HARK2API_ERROR_COOLDOWN` | `10` | 账号遇到网络错误或上游 5xx 后暂停调度的秒数 |
 
 控制台设置页中的 API Key 只保存到当前浏览器的 `sessionStorage`，不会写入服务端文件。
+
+## 多账号调度
+
+- 请求优先分配给**空闲**账号，多个账号可以同时处理请求；所有账号都忙时排队等待，等待超过 `HARK2API_QUEUE_TIMEOUT` 返回 `503`（带 `Retry-After`）。
+- 已知额度用完（每日或月度剩余为 0 且未到重置时间）的账号会被跳过，到重置时间后自动恢复；没有其他账号可用时仍会尝试它。
+- 在消息**发送给 Hark 之前**遇到 Cookie 失效、限流、额度不足、网络错误或上游 5xx，会自动换下一个账号重试。消息一旦发出就不再重试，避免重复生成、重复扣额度。
+- 轮询生成结果时遇到偶发的网络错误或 5xx 会继续轮询，连续失败 5 次才放弃。
+- `/admin/accounts` 返回每个账号的 `active_requests`（进行中请求数）和 `available_at`（冷却或额度恢复时间）；`/admin/status` 的 `accounts` 里有 `busy`、`active_requests`、`waiting`。
+
+## 开发
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+测试会用假的 Hark 客户端替换上游，不需要真实账号，也不会访问网络。
 
 ## 社区交流
 

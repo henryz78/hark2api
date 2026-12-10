@@ -4,7 +4,6 @@ from __future__ import annotations
 import mimetypes
 import os
 import re
-import threading
 import time
 import uuid
 import calendar
@@ -18,16 +17,39 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 
 
+# Upstream HTTP statuses that say "this account cannot serve right now" rather
+# than "this request is wrong", so another account may succeed.
+RETRYABLE_STATUSES = frozenset({402, 408, 425, 429, 500, 502, 503, 504})
+# Statuses that suggest the account is rate limited or out of quota.
+QUOTA_STATUSES = frozenset({402, 429})
+# Consecutive transient failures tolerated while polling a sent message.
+MAX_POLL_FAILURES = 5
+
+
 class HarkError(RuntimeError):
-    """Base error for upstream failures."""
+    """Base error for upstream failures.
+
+    ``retryable`` marks errors another account might not hit. ``sent`` is set
+    once Hark has accepted the message: retrying after that would run the
+    prompt twice, so the account pool only fails over while it is false.
+    """
+
+    retryable = False
+
+    def __init__(self, message: str = "", *, status: int | None = None, retryable: bool | None = None):
+        super().__init__(message)
+        self.status = status
+        self.sent = False
+        if retryable is not None:
+            self.retryable = retryable
 
 
 class HarkAuthError(HarkError):
-    pass
+    retryable = True
 
 
 class HarkNetworkError(HarkError):
-    pass
+    retryable = True
 
 
 class HarkGenerationError(HarkError):
@@ -36,6 +58,10 @@ class HarkGenerationError(HarkError):
 
 class HarkUsageError(HarkError):
     pass
+
+
+class HarkBusyError(HarkError):
+    """Every usable account stayed busy for the whole queue wait."""
 
 
 def parse_cookie_header(text: str | None) -> dict[str, str]:
@@ -263,7 +289,6 @@ class HarkClient:
             "X-Hark-Locale": cfg.locale,
         })
         self._load_cookies()
-        self.lock = threading.Lock()
 
     def _load_cookies(self) -> None:
         header = self.cfg.cookie_header
@@ -291,7 +316,11 @@ class HarkClient:
             raise HarkAuthError("Hark redirected the API request; refresh the cookie")
         if response.status_code >= 400:
             detail = response.text.strip().replace("\n", " ")[:240]
-            raise HarkError(f"Hark API HTTP {response.status_code}: {detail or 'upstream error'}")
+            raise HarkError(
+                f"Hark API HTTP {response.status_code}: {detail or 'upstream error'}",
+                status=response.status_code,
+                retryable=response.status_code in RETRYABLE_STATUSES,
+            )
         try:
             data = response.json()
         except ValueError:
@@ -355,7 +384,7 @@ class HarkClient:
         )
         returned_id = data.get("messageId") or message_id
         if not data.get("success", True):
-            raise HarkGenerationError("Hark rejected the message")
+            raise HarkGenerationError("Hark rejected the message", retryable=True)
         return str(returned_id)
 
     def upload_attachment(
@@ -497,7 +526,8 @@ class HarkClient:
     ) -> HarkResult:
         timeout = int(timeout or self.cfg.chat_timeout)
         deadline = time.monotonic() + timeout
-        with self.lock:
+        sent = False
+        try:
             user_id = self.get_user_id()
             conversation_id = self.create_conversation()
             attachments = None
@@ -505,44 +535,8 @@ class HarkClient:
                 filename, media_type, content = input_attachment
                 attachments = [self.upload_attachment(conversation_id, content, filename, media_type)]
             message_id = self.send_message(conversation_id, prompt, user_id, attachments)
-            emitted = ""
-            last_state: Any = None
-            last_stage: str | None = None
-            terminal_at: float | None = None
-            final_messages: list[dict[str, Any]] = []
-
-            while True:
-                payload = self.get_history(conversation_id)
-                messages = reply_messages(payload, message_id)
-                text = reply_text(messages)
-                attachments = reply_attachments(messages)
-                stage = reply_stage(messages)
-                if on_status and stage != last_stage:
-                    on_status(stage)
-                    last_stage = stage
-                if on_text and text != emitted:
-                    delta = text[len(emitted):] if text.startswith(emitted) else text
-                    if delta:
-                        on_text(delta)
-                    emitted = text
-
-                state = (
-                    text,
-                    tuple(str(a.get("id") or a.get("downloadUrl") or a.get("name")) for a in attachments),
-                    tuple((str(m.get("id")), m.get("isStreaming"), m.get("jobStatus"), m.get("content")) for m in messages),
-                )
-                if reply_terminal(messages):
-                    if state != last_state:
-                        terminal_at = time.monotonic()
-                    elif terminal_at is not None and time.monotonic() - terminal_at >= self.cfg.settle_seconds:
-                        final_messages = messages
-                        break
-                else:
-                    terminal_at = None
-                last_state = state
-                if time.monotonic() >= deadline:
-                    raise HarkGenerationError("timed out waiting for Hark's response")
-                time.sleep(max(0.05, self.cfg.poll_interval))
+            sent = True
+            final_messages = self._wait_for_reply(conversation_id, message_id, deadline, on_text, on_status)
 
             if on_status:
                 on_status("finalizing")
@@ -553,3 +547,66 @@ class HarkClient:
             if not final_text and not downloaded:
                 raise HarkGenerationError("Hark finished without a visible response")
             return HarkResult(conversation_id, message_id, final_text, downloaded)
+        except HarkError as exc:
+            exc.sent = sent
+            raise
+
+    def _wait_for_reply(
+        self,
+        conversation_id: str,
+        message_id: str,
+        deadline: float,
+        on_text: Callable[[str], None] | None,
+        on_status: Callable[[str], None] | None,
+    ) -> list[dict[str, Any]]:
+        emitted = ""
+        last_state: Any = None
+        last_stage: str | None = None
+        terminal_at: float | None = None
+        failures = 0
+
+        while True:
+            try:
+                payload = self.get_history(conversation_id)
+            except HarkAuthError:
+                raise
+            except HarkError as exc:
+                # The message is already running upstream; a flaky poll should
+                # not throw that work away.
+                failures += 1
+                if not exc.retryable or failures > MAX_POLL_FAILURES:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise HarkGenerationError("timed out waiting for Hark's response") from None
+                time.sleep(max(0.05, self.cfg.poll_interval))
+                continue
+            failures = 0
+            messages = reply_messages(payload, message_id)
+            text = reply_text(messages)
+            attachments = reply_attachments(messages)
+            stage = reply_stage(messages)
+            if on_status and stage != last_stage:
+                on_status(stage)
+                last_stage = stage
+            if on_text and text != emitted:
+                delta = text[len(emitted):] if text.startswith(emitted) else text
+                if delta:
+                    on_text(delta)
+                emitted = text
+
+            state = (
+                text,
+                tuple(str(a.get("id") or a.get("downloadUrl") or a.get("name")) for a in attachments),
+                tuple((str(m.get("id")), m.get("isStreaming"), m.get("jobStatus"), m.get("content")) for m in messages),
+            )
+            if reply_terminal(messages):
+                if state != last_state:
+                    terminal_at = time.monotonic()
+                elif terminal_at is not None and time.monotonic() - terminal_at >= self.cfg.settle_seconds:
+                    return messages
+            else:
+                terminal_at = None
+            last_state = state
+            if time.monotonic() >= deadline:
+                raise HarkGenerationError("timed out waiting for Hark's response")
+            time.sleep(max(0.05, self.cfg.poll_interval))

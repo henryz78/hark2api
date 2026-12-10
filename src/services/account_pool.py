@@ -1,4 +1,10 @@
-"""Persistent Hark account selection with authentication-failure failover."""
+"""Persistent Hark accounts with concurrent dispatch and failover.
+
+Each account serves at most ``account_concurrency`` requests at a time. A
+request takes a free slot on the best account available, waits for one when
+every account is busy, and moves to another account when Hark refuses it
+before the message was sent (expired cookie, rate limit, quota, outage).
+"""
 from __future__ import annotations
 
 import json
@@ -7,10 +13,11 @@ import tempfile
 import threading
 import time
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .hark import HarkAuthError, HarkClient, HarkError, HarkResult
+from .hark import QUOTA_STATUSES, HarkAuthError, HarkBusyError, HarkClient, HarkError, HarkResult
 
 
 def _cookie_header(account: dict[str, Any]) -> str:
@@ -25,6 +32,33 @@ def _cookie_header(account: dict[str, Any]) -> str:
 
 def _has_credential(account: dict[str, Any]) -> bool:
     return bool(_cookie_header(account) or account.get("cookie_file"))
+
+
+def quota_blocked_until(account: dict[str, Any], now: float | None = None) -> float | None:
+    """Return when an account's exhausted quota resets, or None if it has quota.
+
+    Only trusts usage that was read successfully and whose reset is still
+    ahead: once the reset time passes, the stale numbers no longer block.
+    """
+    usage = account.get("usage")
+    if not isinstance(usage, dict) or usage.get("status") != "ready":
+        return None
+    now = time.time() if now is None else now
+    blocked: float | None = None
+    for key in ("daily", "monthly"):
+        meter = usage.get(key)
+        if not isinstance(meter, dict):
+            continue
+        remaining = meter.get("remaining")
+        if isinstance(remaining, bool) or not isinstance(remaining, (int, float)) or remaining > 0:
+            continue
+        try:
+            reset = datetime.fromisoformat(str(meter.get("reset_at"))).timestamp()
+        except ValueError:
+            continue
+        if reset > now:
+            blocked = max(blocked or reset, reset)
+    return blocked
 
 
 class AccountStore:
@@ -181,6 +215,11 @@ class HarkAccountPool:
         self.store = AccountStore(cfg.accounts_file)
         self.lock = threading.RLock()
         self.clients: dict[str, HarkClient] = {}
+        self.slots = threading.Condition(self.lock)
+        self.active: dict[str, int] = {}
+        self.dispatched_at: dict[str, float] = {}
+        self.cooldown_until: dict[str, float] = {}
+        self.waiting = 0
         self.virtual_status: dict[str, Any] = {
             "ok": None,
             "note": "",
@@ -218,10 +257,92 @@ class HarkAccountPool:
                 self.clients[account_id] = client
             return client
 
-    def _ordered(self) -> list[dict[str, Any]]:
-        records = [record for record in self._records() if record.get("enabled", True) and _has_credential(record)]
-        healthy = [record for record in records if record.get("ok") is not False]
-        return sorted(healthy or records, key=lambda record: (record.get("last_used") or 0, record.get("use_count") or 0))
+    def _available_at(self, account: dict[str, Any], now: float) -> float | None:
+        """When a quota block or cooldown on the account ends, if one is active."""
+        until = quota_blocked_until(account, now)
+        cooldown = self.cooldown_until.get(str(account["id"]))
+        if cooldown and cooldown > now:
+            until = max(until or cooldown, cooldown)
+        return until
+
+    def _tier(self, exclude: set[str]) -> list[dict[str, Any]]:
+        """Return the best group of accounts a request should use.
+
+        Healthy accounts first, then ones whose last check failed, and only
+        when nothing else is left, accounts that are out of quota or cooling
+        down (their numbers may be stale, so they are tried, not refused).
+        """
+        now = time.time()
+        records = [
+            record for record in self._records()
+            if record.get("enabled", True)
+            and _has_credential(record)
+            and str(record["id"]) not in exclude
+        ]
+        ready = [record for record in records if self._available_at(record, now) is None]
+        healthy = [record for record in ready if record.get("ok") is not False]
+        if healthy:
+            return healthy
+        if ready:
+            return ready
+        return sorted(records, key=lambda record: self._available_at(record, now) or 0)
+
+    def _try_acquire(self, exclude: set[str]) -> tuple[dict[str, Any] | None, bool]:
+        """Take a free slot. Returns (account, any candidate exists)."""
+        with self.lock:
+            tier = self._tier(exclude)
+            limit = max(1, int(self.cfg.account_concurrency))
+            free = [record for record in tier if self.active.get(str(record["id"]), 0) < limit]
+            if not free:
+                return None, bool(tier)
+            account = min(free, key=lambda record: (
+                self.active.get(str(record["id"]), 0),
+                self.dispatched_at.get(str(record["id"]), 0.0),
+                record.get("last_used") or 0,
+                record.get("use_count") or 0,
+            ))
+            account_id = str(account["id"])
+            self.active[account_id] = self.active.get(account_id, 0) + 1
+            self.dispatched_at[account_id] = time.monotonic()
+            return account, True
+
+    def _acquire(
+        self,
+        exclude: set[str],
+        on_status: Callable[[str], None] | None = None,
+    ) -> dict[str, Any] | None:
+        account, exists = self._try_acquire(exclude)
+        if account is not None or not exists:
+            return account
+        if on_status:
+            on_status("queued")
+        deadline = time.monotonic() + max(0.0, float(self.cfg.queue_timeout))
+        with self.slots:
+            self.waiting += 1
+            try:
+                while True:
+                    account, exists = self._try_acquire(exclude)
+                    if account is not None or not exists:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise HarkBusyError("all Hark accounts are busy; try again later")
+                    # Wake up periodically too: accounts can be added or re-enabled.
+                    self.slots.wait(min(remaining, 1.0))
+            finally:
+                self.waiting -= 1
+        if account is not None and on_status:
+            on_status("waiting")
+        return account
+
+    def _release(self, account_id: str) -> None:
+        with self.slots:
+            count = self.active.get(account_id, 0) - 1
+            if count > 0:
+                self.active[account_id] = count
+            else:
+                self.active.pop(account_id, None)
+            self.slots.notify_all()
 
     def run(
         self,
@@ -232,12 +353,14 @@ class HarkAccountPool:
         require_attachment: bool = False,
         input_attachment: tuple[str, str, bytes] | None = None,
     ) -> HarkResult:
-        candidates = self._ordered()
-        if not candidates:
-            raise HarkAuthError("no Hark account is configured")
+        tried: set[str] = set()
         last_error: HarkError | None = None
-        for account in candidates:
+        while True:
+            account = self._acquire(tried, on_status)
+            if account is None:
+                break
             account_id = str(account["id"])
+            tried.add(account_id)
             try:
                 result = self._client(account).run(
                     prompt,
@@ -247,19 +370,34 @@ class HarkAccountPool:
                     require_attachment=require_attachment,
                     input_attachment=input_attachment,
                 )
-                result.account_id = account_id
-                self._mark_success(account)
-                return result
-            except HarkAuthError as exc:
-                last_error = exc
-                self._mark_failure(account, str(exc))
-                continue
-            except HarkError:
+            except HarkError as exc:
+                self._record_failure(account, exc)
+                if exc.retryable and not exc.sent:
+                    last_error = exc
+                    continue
                 raise
-        raise last_error or HarkAuthError("no Hark account is available")
+            finally:
+                self._release(account_id)
+            result.account_id = account_id
+            self._mark_success(account)
+            return result
+        if last_error is not None:
+            raise last_error
+        raise HarkAuthError("no Hark account is configured")
+
+    def _record_failure(self, account: dict[str, Any], exc: HarkError) -> None:
+        account_id = str(account["id"])
+        if isinstance(exc, HarkAuthError):
+            self._mark_failure(account, str(exc))
+        elif exc.status in QUOTA_STATUSES:
+            self.cooldown_until[account_id] = time.time() + float(self.cfg.quota_cooldown)
+            self._start_usage_refresh(account_id)
+        elif exc.retryable and not exc.sent:
+            self.cooldown_until[account_id] = time.time() + float(self.cfg.error_cooldown)
 
     def _mark_success(self, account: dict[str, Any]) -> None:
         account_id = str(account["id"])
+        self.cooldown_until.pop(account_id, None)
         if account_id == "env":
             self.virtual_status.update(ok=True, note="", last_used=time.time(), use_count=self.virtual_status["use_count"] + 1)
         else:
@@ -282,7 +420,17 @@ class HarkAccountPool:
                 continue
         return count
 
+    def _with_runtime(self, account: dict[str, Any]) -> dict[str, Any]:
+        account_id = str(account.get("id"))
+        record = dict(account)
+        record["active_requests"] = self.active.get(account_id, 0)
+        record["available_at"] = self._available_at(account, time.time()) if account_id else None
+        return record
+
     def list_accounts(self) -> list[dict[str, Any]]:
+        return [self._with_runtime(account) for account in self._list_accounts()]
+
+    def _list_accounts(self) -> list[dict[str, Any]]:
         persisted = self.store.list_public()
         if persisted:
             return persisted
@@ -331,6 +479,9 @@ class HarkAccountPool:
                 "healthy": int(self.virtual_status["ok"] is True),
                 "error": int(self.virtual_status["ok"] is False),
             }
+        stats["busy"] = sum(1 for count in self.active.values() if count > 0)
+        stats["active_requests"] = sum(self.active.values())
+        stats["waiting"] = self.waiting
         return stats
 
     def add_account(self, label: str, cookie_header: str) -> dict[str, Any]:

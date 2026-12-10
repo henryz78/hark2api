@@ -59,6 +59,13 @@ class Config:
     settle_seconds: float = field(default_factory=lambda: float(_env("HARK2API_SETTLE_SECONDS", "1.5")))
     max_media_bytes: int = field(default_factory=lambda: int(_env("HARK2API_MAX_MEDIA_BYTES", str(128 * 1024 * 1024))))
     task_queue_limit: int = field(default_factory=lambda: int(_env("HARK2API_TASK_QUEUE_LIMIT", "8")))
+    # Requests one Hark account runs at the same time.
+    account_concurrency: int = field(default_factory=lambda: max(1, int(_env("HARK2API_ACCOUNT_CONCURRENCY", "1"))))
+    # Seconds a request may wait for a free account before failing with 503.
+    queue_timeout: float = field(default_factory=lambda: float(_env("HARK2API_QUEUE_TIMEOUT", "300")))
+    # Seconds an account is skipped after a rate-limit/quota error, and after other retryable errors.
+    quota_cooldown: float = field(default_factory=lambda: float(_env("HARK2API_QUOTA_COOLDOWN", "60")))
+    error_cooldown: float = field(default_factory=lambda: float(_env("HARK2API_ERROR_COOLDOWN", "10")))
 
     @property
     def data_dir(self) -> str:
