@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import mimetypes
 import queue
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -21,11 +23,30 @@ from pydantic import BaseModel, Field, model_validator
 from config import CFG, PROJECT_DIR
 from services.account_pool import HarkAccountPool
 from services.hark import HarkAuthError, HarkBusyError, HarkError, HarkGenerationError, HarkNetworkError
+from storage.media import cleanup_media, media_files, start_media_janitor
 from storage.task_store import TaskStore
 
 
 CFG.ensure_dirs()
-app = FastAPI(title="hark2api", version="0.1.0")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    janitor = None
+    if CFG.media_retention_days > 0:
+        janitor = start_media_janitor(
+            CFG.media_dir,
+            CFG.media_retention_days * 86400,
+            CFG.media_cleanup_interval,
+        )
+    try:
+        yield
+    finally:
+        if janitor is not None:
+            janitor.set()
+
+
+app = FastAPI(title="hark2api", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -34,7 +55,11 @@ app.add_middleware(
     expose_headers=["*"],
 )
 client = HarkAccountPool(CFG)
-tasks = TaskStore(CFG.tasks_file)
+tasks = TaskStore(
+    CFG.tasks_file,
+    retention_seconds=CFG.task_retention_days * 86400,
+    max_records=CFG.task_max_records,
+)
 
 
 def _error_type(status: int) -> str:
@@ -112,7 +137,8 @@ def auth(authorization: str | None = Header(default=None)):
         return True
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(401, "missing Authorization: Bearer <key>")
-    if authorization.split(None, 1)[1].strip() != CFG.api_key:
+    supplied = authorization[len("bearer "):].strip()
+    if not hmac.compare_digest(supplied.encode(), CFG.api_key.encode()):
         raise HTTPException(401, "invalid API key")
     return True
 
@@ -256,7 +282,10 @@ def _image_data(images: list[dict[str, Any]], prompt: str, response_format: str,
         item = {"revised_prompt": prompt}
         if response_format == "b64_json":
             path = Path(str(image.get("path") or (Path(CFG.media_dir) / filename)))
-            item["b64_json"] = base64.b64encode(path.read_bytes()).decode()
+            try:
+                item["b64_json"] = base64.b64encode(path.read_bytes()).decode()
+            except FileNotFoundError:
+                raise HTTPException(410, "image file is no longer available (removed by media cleanup)") from None
         else:
             item["url"] = f"{_base_url(request)}/v1/media/{filename}"
         data.append(item)
@@ -326,11 +355,11 @@ def _queue_image(
         "input": input_meta,
     }, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
-    existing = tasks.list(limit=1000)
-    if key_hash:
-        for task in existing:
-            if task.get("idempotency_key_hash") != key_hash:
-                continue
+    # Look-up, queue check and creation happen under the store lock, so two
+    # concurrent requests with the same key cannot both create a task.
+    with tasks.lock:
+        task = tasks.find(idempotency_key_hash=key_hash) if key_hash else None
+        if task is not None:
             if task.get("request_hash") != request_hash:
                 raise HTTPException(409, "Idempotency-Key reused with different request")
             return JSONResponse(status_code=202, content={
@@ -340,19 +369,15 @@ def _queue_image(
                 "phase": task.get("phase", "排队中"),
                 "created_at": task["created_at"],
             })
-    active = sum(
-        task.get("kind") == "image" and task.get("status") in {"queued", "processing"}
-        for task in existing
-    )
-    if active >= CFG.task_queue_limit:
-        raise HTTPException(429, "image task queue is full")
-    task = tasks.create(
-        "image",
-        prompt,
-        response_format=response_format,
-        request_hash=request_hash,
-        idempotency_key_hash=key_hash,
-    )
+        if tasks.count_active("image") >= CFG.task_queue_limit:
+            raise HTTPException(429, "image task queue is full")
+        task = tasks.create(
+            "image",
+            prompt,
+            response_format=response_format,
+            request_hash=request_hash,
+            idempotency_key_hash=key_hash,
+        )
     task_id = task["id"]
 
     def worker():
@@ -428,7 +453,14 @@ def _response_event(event: str, data: dict[str, Any]) -> str:
     return "event: " + event + "\n" + _sse(data)
 
 
-def _response_envelope(response_id: str, message_id: str, model: str, status: str, text: str = "") -> dict[str, Any]:
+def _response_envelope(
+    response_id: str,
+    message_id: str,
+    model: str,
+    status: str,
+    text: str = "",
+    error: dict[str, str] | None = None,
+) -> dict[str, Any]:
     return {
         "id": response_id,
         "object": "response",
@@ -443,6 +475,7 @@ def _response_envelope(response_id: str, message_id: str, model: str, status: st
             "content": ([{"type": "output_text", "text": text, "annotations": []}] if text else []),
         }],
         "output_text": text,
+        "error": error,
     }
 
 def _stream_completion(prompt: str, model: str, timeout: int | None, base_url: str):
@@ -528,7 +561,10 @@ def _stream_response(prompt: str, model: str, timeout: int | None, base_url: str
         elif kind == "error":
             yield _response_event("response.failed", {
                 "type": "response.failed",
-                "response": _response_envelope(response_id, message_id, model, "failed"),
+                "response": _response_envelope(
+                    response_id, message_id, model, "failed", full,
+                    error={"code": "server_error", "message": str(value)},
+                ),
             })
             break
         else:
@@ -727,9 +763,7 @@ def media(name: str):
 
 def _media_items(request: Request) -> list[dict[str, Any]]:
     items = []
-    for path in Path(CFG.media_dir).iterdir():
-        if not path.is_file() or path.name == ".gitkeep":
-            continue
+    for path in media_files(CFG.media_dir):
         media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         items.append({
             "name": path.name,
@@ -900,11 +934,7 @@ def admin_delete_task(task_id: str, _=Depends(auth)):
 
 @app.post("/admin/tasks/clear")
 def admin_clear_tasks(_=Depends(auth)):
-    removed = 0
-    for task in tasks.list(limit=10000):
-        if task.get("status") in {"completed", "failed"} and tasks.remove(task["id"]):
-            removed += 1
-    return {"ok": True, "removed": removed}
+    return {"ok": True, "removed": tasks.clear_finished()}
 
 
 @app.get("/admin/media")
@@ -915,26 +945,7 @@ def admin_media(request: Request, _=Depends(auth)):
 
 @app.post("/admin/media/cleanup")
 def admin_cleanup_media(req: MediaCleanupRequest, _=Depends(auth)):
-    cutoff = time.time() - req.max_age_seconds
-    removed = 0
-    bytes_removed = 0
-    errors = []
-    for path in Path(CFG.media_dir).iterdir():
-        if not path.is_file() or path.name == ".gitkeep" or path.stat().st_mtime > cutoff:
-            continue
-        size = path.stat().st_size
-        if req.dry_run:
-            removed += 1
-            bytes_removed += size
-            continue
-        try:
-            path.unlink()
-            removed += 1
-            bytes_removed += size
-        except OSError as exc:
-            errors.append(f"{path.name}: {exc}")
-    return {"ok": not errors, "dry_run": req.dry_run, "removed": removed,
-            "bytes_removed": bytes_removed, "errors": errors}
+    return cleanup_media(CFG.media_dir, req.max_age_seconds, dry_run=req.dry_run)
 
 
 @app.delete("/admin/media/{name}")
@@ -954,7 +965,7 @@ def admin_delete_media(name: str, _=Depends(auth)):
 @app.get("/admin/status")
 def admin_status(_=Depends(auth)):
     cookie_count = client.cookie_count()
-    media = [path for path in Path(CFG.media_dir).iterdir() if path.is_file() and path.name != ".gitkeep"]
+    media = media_files(CFG.media_dir)
     return {
         "service": "hark2api",
         "upstream": CFG.upstream,

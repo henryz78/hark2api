@@ -136,3 +136,41 @@ def test_image_task_idempotency(api, monkeypatch):
 
 def test_media_rejects_path_traversal(api):
     assert api.get("/v1/media/..%2F.env").status_code == 404
+
+
+def test_malformed_bearer_header_is_401(api, monkeypatch):
+    monkeypatch.setattr(appmod.CFG, "api_key", "secret")
+    assert api.get("/v1/models", headers={"Authorization": "Bearer "}).status_code == 401
+
+
+def test_responses_stream_reports_error(api, monkeypatch):
+    fake_run(monkeypatch, error=RuntimeError("upstream exploded"))
+    with api.stream("POST", "/v1/responses", json={"input": "hi", "stream": True}) as response:
+        body = response.read().decode()
+    failed = [line for line in body.splitlines() if line.startswith("data: ") and "response.failed" in line]
+    event = json.loads(failed[0][6:])
+    assert event["response"]["status"] == "failed"
+    assert event["response"]["error"]["message"] == "upstream exploded"
+
+
+def test_b64_of_removed_image_is_410(api, monkeypatch):
+    attachments = _image_attachment()
+    fake_run(monkeypatch, attachments=attachments)
+    created = api.post("/v1/images/tasks", json={"prompt": "gone", "response_format": "b64_json"}).json()
+    for _ in range(100):
+        if appmod.tasks.get(created["task_id"])["status"] == "completed":
+            break
+        time.sleep(0.02)
+    Path(attachments[0]["path"]).unlink()
+    assert api.get(f"/v1/images/tasks/{created['task_id']}").status_code == 410
+
+
+def test_admin_clear_tasks_keeps_active(api):
+    active = appmod.tasks.create("image", "still running")["id"]
+    done = appmod.tasks.create("image", "done")["id"]
+    appmod.tasks.update(done, status="completed")
+    removed = api.post("/admin/tasks/clear").json()["removed"]
+    assert removed >= 1
+    assert appmod.tasks.get(active) is not None
+    assert appmod.tasks.get(done) is None
+    appmod.tasks.remove(active)

@@ -127,6 +127,10 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 | `HARK2API_QUEUE_TIMEOUT` | `300` | 所有账号都忙时，请求排队等待的最长秒数；超时返回 503 |
 | `HARK2API_QUOTA_COOLDOWN` | `60` | 账号遇到限流或额度不足（HTTP 429/402）后暂停调度的秒数 |
 | `HARK2API_ERROR_COOLDOWN` | `10` | 账号遇到网络错误或上游 5xx 后暂停调度的秒数 |
+| `HARK2API_TASK_RETENTION_DAYS` | `30` | 已结束的任务记录保留天数，`0` 表示不按时间清理 |
+| `HARK2API_TASK_MAX_RECORDS` | `1000` | 最多保留的已结束任务记录数，`0` 表示不限 |
+| `HARK2API_MEDIA_RETENTION_DAYS` | `0` | 自动删除超过该天数的生成媒体文件，`0` 表示关闭（默认不自动删除） |
+| `HARK2API_MEDIA_CLEANUP_INTERVAL` | `3600` | 媒体自动清理的执行间隔秒数 |
 
 控制台设置页中的 API Key 只保存到当前浏览器的 `sessionStorage`，不会写入服务端文件。
 
@@ -137,6 +141,11 @@ Compose 会把 `./data` 挂载到容器内的 `/app/data`，用于保存账号�
 - 在消息**发送给 Hark 之前**遇到 Cookie 失效、限流、额度不足、网络错误或上游 5xx，会自动换下一个账号重试。消息一旦发出就不再重试，避免重复生成、重复扣额度。
 - 轮询生成结果时遇到偶发的网络错误或 5xx 会继续轮询，连续失败 5 次才放弃。
 - `/admin/accounts` 返回每个账号的 `active_requests`（进行中请求数）和 `available_at`（冷却或额度恢复时间）；`/admin/status` 的 `accounts` 里有 `busy`、`active_requests`、`waiting`。
+
+## 数据保留
+
+- 任务记录：新建任务时自动清理超过 `HARK2API_TASK_RETENTION_DAYS` 天或超出 `HARK2API_TASK_MAX_RECORDS` 条的**已结束**任务，排队中和处理中的任务不会被清理。`Idempotency-Key` 在任务记录保留期内有效。
+- 媒体文件：设置 `HARK2API_MEDIA_RETENTION_DAYS` 后，服务启动时和之后每隔 `HARK2API_MEDIA_CLEANUP_INTERVAL` 秒清理一次过期文件；下载中断留下的 `.part` 临时文件超过 1 小时也会被清理。图片被清理后，以 `b64_json` 查询对应任务会返回 `410`。
 
 ## 开发
 

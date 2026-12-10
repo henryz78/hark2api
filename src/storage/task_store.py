@@ -1,4 +1,9 @@
-"""Small persistent store for locally queued Hark image jobs."""
+"""Small persistent store for locally queued Hark image jobs.
+
+Finished tasks are pruned by age and count whenever a task is created, so the
+JSON file (rewritten on every update) stays small. Active tasks are never
+pruned.
+"""
 from __future__ import annotations
 
 import json
@@ -11,14 +16,19 @@ from pathlib import Path
 from typing import Any
 
 
+ACTIVE_STATUSES = frozenset({"queued", "processing"})
+
+
 class TaskStore:
-    def __init__(self, path: str):
+    def __init__(self, path: str, retention_seconds: float = 0, max_records: int = 0):
         self.path = Path(path)
         self.lock = threading.RLock()
+        self.retention_seconds = max(0.0, float(retention_seconds))
+        self.max_records = max(0, int(max_records))
         self.tasks: dict[str, dict[str, Any]] = self._read()
         changed = False
         for task in self.tasks.values():
-            if task.get("status") in {"queued", "processing"}:
+            if task.get("status") in ACTIVE_STATUSES:
                 task.update(
                     status="failed",
                     progress=None,
@@ -28,7 +38,7 @@ class TaskStore:
                 )
                 task["updated_at"] = int(time.time())
                 changed = True
-        if changed:
+        if self._prune() or changed:
             self._write()
 
     def _read(self) -> dict[str, dict[str, Any]]:
@@ -70,6 +80,7 @@ class TaskStore:
             **fields,
         }
         with self.lock:
+            self._prune()
             self.tasks[task["id"]] = task
             self._write()
         return dict(task)
@@ -101,11 +112,57 @@ class TaskStore:
             self._write()
             return True
 
-    def clear(self, keep: int = 0) -> int:
+    def find(self, **fields: Any) -> dict[str, Any] | None:
+        """Return the newest task whose fields all match."""
         with self.lock:
-            ordered = sorted(self.tasks.values(), key=lambda item: item.get("created_at", 0), reverse=True)
-            keep_ids = {task["id"] for task in ordered[:max(0, keep)]}
-            removed = len(self.tasks) - len(keep_ids)
-            self.tasks = {task_id: task for task_id, task in self.tasks.items() if task_id in keep_ids}
-            self._write()
+            matches = [
+                task for task in self.tasks.values()
+                if all(task.get(key) == value for key, value in fields.items())
+            ]
+            if not matches:
+                return None
+            return dict(max(matches, key=lambda item: item.get("created_at", 0)))
+
+    def count_active(self, kind: str | None = None) -> int:
+        with self.lock:
+            return sum(
+                task.get("status") in ACTIVE_STATUSES
+                and (kind is None or task.get("kind") == kind)
+                for task in self.tasks.values()
+            )
+
+    def clear_finished(self) -> int:
+        with self.lock:
+            finished = [task_id for task_id, task in self.tasks.items() if task.get("status") not in ACTIVE_STATUSES]
+            for task_id in finished:
+                del self.tasks[task_id]
+            if finished:
+                self._write()
+            return len(finished)
+
+    def prune(self) -> int:
+        with self.lock:
+            removed = self._prune()
+            if removed:
+                self._write()
             return removed
+
+    def _prune(self) -> int:
+        """Drop expired and surplus finished tasks; the caller writes the file."""
+        def stamp(task: dict[str, Any]) -> float:
+            return task.get("updated_at") or task.get("created_at") or 0
+
+        finished = sorted(
+            (task_id for task_id, task in self.tasks.items() if task.get("status") not in ACTIVE_STATUSES),
+            key=lambda task_id: stamp(self.tasks[task_id]),
+        )
+        doomed: set[str] = set()
+        if self.retention_seconds:
+            cutoff = time.time() - self.retention_seconds
+            doomed.update(task_id for task_id in finished if stamp(self.tasks[task_id]) < cutoff)
+        if self.max_records:
+            survivors = [task_id for task_id in finished if task_id not in doomed]
+            doomed.update(survivors[:max(0, len(survivors) - self.max_records)])
+        for task_id in doomed:
+            del self.tasks[task_id]
+        return len(doomed)

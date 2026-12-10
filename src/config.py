@@ -66,6 +66,13 @@ class Config:
     # Seconds an account is skipped after a rate-limit/quota error, and after other retryable errors.
     quota_cooldown: float = field(default_factory=lambda: float(_env("HARK2API_QUOTA_COOLDOWN", "60")))
     error_cooldown: float = field(default_factory=lambda: float(_env("HARK2API_ERROR_COOLDOWN", "10")))
+    # Finished task records older than this many days are dropped (0 keeps them by age).
+    task_retention_days: float = field(default_factory=lambda: float(_env("HARK2API_TASK_RETENTION_DAYS", "30")))
+    # At most this many finished task records are kept (0 means no limit).
+    task_max_records: int = field(default_factory=lambda: int(_env("HARK2API_TASK_MAX_RECORDS", "1000")))
+    # Generated media older than this many days is deleted in the background (0 disables).
+    media_retention_days: float = field(default_factory=lambda: float(_env("HARK2API_MEDIA_RETENTION_DAYS", "0")))
+    media_cleanup_interval: float = field(default_factory=lambda: float(_env("HARK2API_MEDIA_CLEANUP_INTERVAL", "3600")))
 
     @property
     def data_dir(self) -> str:
